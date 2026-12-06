@@ -21,7 +21,8 @@ const COMMANDS = [
 const IMPLEMENTED = {
   auth: './commands/auth.js',
   scan: './commands/scan.js',
-  host: './commands/host-new.js'
+  host: './commands/host-new.js',
+  bootstrap: './commands/bootstrap.js'
 };
 
 function help() {
