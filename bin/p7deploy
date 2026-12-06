@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+import { cli } from '../src/cli.js';
+
+cli(process.argv.slice(2)).catch(error => {
+  process.stderr.write(`${error?.message || error}\n`);
+  process.exit(4);
+});

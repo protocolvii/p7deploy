@@ -1,0 +1,6 @@
+node_modules/
+.p7deploy/
+*.log
+.DS_Store
+dist/
+release/

@@ -1,0 +1,18 @@
+{
+  "name": "p7deploy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Ship a built web app image to a cloud host and put a domain on it.",
+  "type": "module",
+  "bin": {
+    "p7deploy": "./bin/p7deploy"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node ./bin/p7deploy",
+    "help": "node ./bin/p7deploy --help"
+  },
+  "license": "UNLICENSED"
+}
