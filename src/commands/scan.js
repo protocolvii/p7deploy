@@ -28,27 +28,27 @@ export async function run({ flags }) {
     errors
   );
   const instances = await safe(
-    () => ecs.describeInstances(buildRequest(ecsPkg, 'DescribeInstances', { RegionId: region, PageSize: 100 })),
+    () => ecs.describeInstances(buildRequest(ecsPkg, 'DescribeInstances', { regionId: region, pageSize: 100 })),
     'ecs DescribeInstances',
     errors
   );
   const vpcs = await safe(
-    () => vpc.describeVpcs(buildRequest(vpcPkg, 'DescribeVpcs', { RegionId: region, PageSize: 50 })),
+    () => vpc.describeVpcs(buildRequest(vpcPkg, 'DescribeVpcs', { regionId: region, pageSize: 50 })),
     'vpc DescribeVpcs',
     errors
   );
   const vswitches = await safe(
-    () => vpc.describeVSwitches(buildRequest(vpcPkg, 'DescribeVSwitches', { RegionId: region, PageSize: 50 })),
+    () => vpc.describeVSwitches(buildRequest(vpcPkg, 'DescribeVSwitches', { regionId: region, pageSize: 50 })),
     'vpc DescribeVSwitches',
     errors
   );
   const groups = await safe(
-    () => ecs.describeSecurityGroups(buildRequest(ecsPkg, 'DescribeSecurityGroups', { RegionId: region, PageSize: 50 })),
+    () => ecs.describeSecurityGroups(buildRequest(ecsPkg, 'DescribeSecurityGroups', { regionId: region, pageSize: 50 })),
     'ecs DescribeSecurityGroups',
     errors
   );
   const keyPairs = await safe(
-    () => ecs.describeKeyPairs(buildRequest(ecsPkg, 'DescribeKeyPairs', { RegionId: region, PageSize: 50 })),
+    () => ecs.describeKeyPairs(buildRequest(ecsPkg, 'DescribeKeyPairs', { regionId: region, pageSize: 50 })),
     'ecs DescribeKeyPairs',
     errors
   );
@@ -77,6 +77,7 @@ export async function run({ flags }) {
 
   const vswitchList = (vswitches?.body?.vSwitches?.vSwitch || []).map(item => ({
     id: item.vSwitchId,
+    name: item.vSwitchName,
     zone: item.zoneId,
     cidr: item.cidrBlock,
     vpc: item.vpcId
@@ -87,8 +88,8 @@ export async function run({ flags }) {
     const detail = await safe(
       () => ecs.describeSecurityGroupAttribute(
         buildRequest(ecsPkg, 'DescribeSecurityGroupAttribute', {
-          RegionId: region,
-          SecurityGroupId: item.securityGroupId
+          regionId: region,
+          securityGroupId: item.securityGroupId
         })
       ),
       `ecs DescribeSecurityGroupAttribute ${item.securityGroupId}`,
@@ -96,7 +97,7 @@ export async function run({ flags }) {
     );
     const permissions = detail?.body?.permissions?.permission || [];
     const openPorts = permissions
-      .filter(rule => String(rule.sourceCidrIp || '').includes('0.0.0.0/0') && rule.ipProtocol === 'tcp')
+      .filter(rule => String(rule.sourceCidrIp || '').includes('0.0.0.0/0') && String(rule.ipProtocol || '').toLowerCase() === 'tcp')
       .map(rule => rule.portRange);
     groupList.push({
       id: item.securityGroupId,
@@ -111,28 +112,44 @@ export async function run({ flags }) {
     fingerprint: item.keyPairFingerPrint
   }));
 
-  const reusable = [];
-  if (vpcList.length) reusable.push(`VPC ${vpcList[0].id}（${vpcList[0].cidr}）`);
-  if (vswitchList.length) reusable.push(`交换机 ${vswitchList[0].id}（${vswitchList[0].zone}）`);
-  const openGroup = groupList.find(group => group.openFromAny.includes('80/80') && group.openFromAny.includes('443/443'));
-  if (openGroup) reusable.push(`安全组 ${openGroup.id}（已放行 80/443）`);
-  if (keyList.some(key => key.name === 'p7-deploy')) reusable.push('密钥对 p7-deploy');
+  const ours = name => String(name || '').startsWith('p7-');
 
-  const missing = [];
-  if (!groupList.some(group => group.openFromAny.includes('80/80'))) missing.push('没有安全组放行 80');
-  if (!groupList.some(group => group.openFromAny.includes('443/443'))) missing.push('没有安全组放行 443');
-  if (!keyList.some(key => key.name === 'p7-deploy')) missing.push('没有 p7-deploy 密钥对（会在 host new 时导入）');
-  if (!domainList.length) missing.push('账号下没有域名，域名与证书要用户手动完成');
+  const reusable = [];
+  const toCreate = [];
+
+  const ourVpc = vpcList.find(item => ours(item.name));
+  if (ourVpc) reusable.push(`VPC ${ourVpc.id}（${ourVpc.name}，${ourVpc.cidr}）`);
+  else toCreate.push('VPC p7-default（192.168.0.0/16）');
+
+  const ourSwitch = ourVpc ? vswitchList.find(item => item.vpc === ourVpc.id && ours(item.name)) : null;
+  if (ourSwitch) reusable.push(`交换机 ${ourSwitch.id}（${ourSwitch.zone}）`);
+  else toCreate.push(`交换机 p7-default（${vswitchList[0]?.zone || '自动选可用区'}）`);
+
+  const ourGroup = groupList.find(
+    group => ours(group.name) && group.openFromAny.includes('80/80') && group.openFromAny.includes('443/443')
+  );
+  if (ourGroup) reusable.push(`安全组 ${ourGroup.id}（已放行 80/443）`);
+  else toCreate.push('安全组 p7-default（放行 22/80/443）');
+
+  if (keyList.some(key => key.name === 'p7-deploy')) reusable.push('密钥对 p7-deploy');
+  else toCreate.push('密钥对 p7-deploy（导入本机公钥）');
+
+  const notes = [];
+  if (vpcList.length && !ourVpc) notes.push(`现有 ${vpcList.length} 个 VPC 属于其他服务，默认不接入`);
+  if (!domainList.length) notes.push('账号下没有域名，域名与证书要用户手动完成');
 
   const decisions = [];
-  if (instanceList.length) {
-    decisions.push(`已有 ${instanceList.length} 台主机，可复用其中一台，也可新建`);
+  const ourHosts = instanceList.filter(item => ours(item.name));
+  if (ourHosts.length) {
+    decisions.push(`有 ${ourHosts.length} 台 p7- 主机可复用`);
+  } else if (instanceList.length) {
+    decisions.push(`现有 ${instanceList.length} 台主机都不是本工具创建的：复用其中一台，还是新建`);
   } else {
     decisions.push('没有主机，需要新建（会先出 plan）');
   }
 
   if (json) {
-    process.stdout.write(`${JSON.stringify({ region, domains: domainList, instances: instanceList, vpcs: vpcList, vswitches: vswitchList, securityGroups: groupList, keyPairs: keyList, errors, reusable, missing, decisions }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ region, domains: domainList, instances: instanceList, vpcs: vpcList, vswitches: vswitchList, securityGroups: groupList, keyPairs: keyList, errors, reusable, toCreate, notes, decisions }, null, 2)}\n`);
     return;
   }
 
@@ -158,7 +175,8 @@ export async function run({ flags }) {
     '',
     '结论',
     `  可复用：${reusable.length ? reusable.join('、') : '无'}`,
-    `  需要补：${missing.length ? missing.join('；') : '无'}`,
+    `  待创建：${toCreate.length ? toCreate.join('、') : '无'}`,
+    ...(notes.length ? [`  注意：${notes.join('；')}`] : []),
     `  需要你定：${decisions.join('；')}`
   ];
 
