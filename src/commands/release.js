@@ -248,7 +248,7 @@ if [ -e "$backup" ]; then
 fi
 step=44
 rm -rf -- "$dir/data" "$dir/logs" "$releases"
-rm -f -- "$dir/docker-compose.yml" "$dir/dns.json"
+rm -f -- "$dir/docker-compose.yml" "$dir/dns.json" "$dir/owner.json"
 if [ -d "$dir" ] && [ -z "$(ls -A -- "$dir")" ]; then rmdir -- "$dir"; fi
 printf 'DONE=yes\n'
 `;
