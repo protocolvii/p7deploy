@@ -20,9 +20,9 @@ const DISK = { category: 'cloud_essd', size: 40 };
 const BILLING = { instanceChargeType: 'PostPaid', internetChargeType: 'PayByTraffic' };
 // 按流量计费时，带宽峰值本身不额外收费，直接给到上限，不做限制。
 const MAX_BANDWIDTH = 100;
-const PREFERRED_FAMILIES = ['ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
+const PREFERRED_FAMILIES = ['ecs.u2a', 'ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
 const SPEC_MEMORY = new Map([['small', 2], ['medium', 4], ['large', 8]]);
-const AMD_ORDER = ['ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
+const AMD_ORDER = ['ecs.u2a', 'ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
 // 规格族优先级：AMD 计算型按代数新到旧，其次其他 AMD，最后其他。
 const familyRank = item => {
   const family = String(item.instanceTypeFamily || '');
@@ -158,7 +158,8 @@ async function preferredType(ecs, ids, memory) {
   return null;
 }
 
-async function chooseType(ecs, zone, memory) {
+async function chooseType(ecs, zone, spec) {
+  const memory = SPEC_MEMORY.get(spec);
   const ids = await availableInstanceTypes(ecs, zone);
   const preferred = await preferredType(ecs, ids, memory);
   if (preferred) return preferred;
@@ -183,12 +184,13 @@ async function chooseType(ecs, zone, memory) {
   return candidates[0] || null;
 }
 
-async function chooseZone(ecs, memory) {
+async function chooseZone(ecs, spec) {
+  const memory = SPEC_MEMORY.get(spec);
   const body = await ecs('DescribeZones', { instanceChargeType: BILLING.instanceChargeType });
   const zones = (body.zones?.zone || []).map(item => item.zoneId);
   let best;
   for (const zoneId of zones) {
-    const type = await chooseType(ecs, zoneId, memory);
+    const type = await chooseType(ecs, zoneId, spec);
     if (!type) continue;
     const distance = Math.abs(type.cpuCoreCount / 2 - 1) + Math.abs(type.memorySize / memory - 1);
     if (!best || distance < best.distance ||
@@ -421,7 +423,7 @@ export async function run({ flags }) {
     let localExists, ports, image, type;
     let zone = existing?.zoneId || settings.zone;
     if (!zone) {
-      const picked = await chooseZone(ecs, SPEC_MEMORY.get(settings.spec));
+      const picked = await chooseZone(ecs, settings.spec);
       zone = picked.zoneId;
       type = picked.type;
     }
