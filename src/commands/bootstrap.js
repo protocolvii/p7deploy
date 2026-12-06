@@ -1,3 +1,4 @@
+import { execFile, spawn } from 'node:child_process';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -5,6 +6,13 @@ import { runScript } from '../ssh.js';
 
 const MIN_DISK_KB = 4194304;
 const PLATFORM = 'linux/amd64';
+// 直连不通时的镜像站候选。2026 年实测仍可用；探测看 200/401/302，000 视为不可用。
+const MIRRORS = [
+  'https://docker.1panel.live',
+  'https://docker.m.daocloud.io',
+  'https://docker.1ms.run',
+  'https://mirror.iscas.ac.cn'
+];
 
 const CHECK = `
 . /etc/os-release
@@ -58,6 +66,89 @@ else
 fi
 `;
 
+const pullScript = image => {
+  const qualified = image.includes('/') ? image : `library/${image}`;
+  return `
+if docker image inspect ${image} >/dev/null 2>&1; then printf 'IMG=cached\\n'; exit 0; fi
+if docker pull --platform ${PLATFORM} ${image} >/dev/null 2>&1; then printf 'IMG=direct\\n'; exit 0; fi
+for mirror in ${MIRRORS.join(' ')}; do
+  code=$(curl -s -o /dev/null -m 8 -w '%{http_code}' "$mirror/v2/" || printf '000')
+  case "$code" in
+    200|401|302) ;;
+    *) continue ;;
+  esac
+  host=\${mirror#https://}
+  if docker pull --platform ${PLATFORM} "$host/${qualified}" >/dev/null 2>&1; then
+    docker tag "$host/${qualified}" ${image}
+    printf 'IMG=prefix:%s\\n' "$mirror"
+    exit 0
+  fi
+done
+printf 'IMG=failed\\n'
+`;
+};
+
+function runLocal(command, args, timeout = 600_000) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { timeout, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+      if (error) {
+        reject(Object.assign(new Error(`${command} 执行失败`), {
+          detail: String(stderr || error.message).slice(0, 500)
+        }));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+async function fetchImageLocally(image, progress) {
+  try {
+    progress(`本机直连拉取 ${image}`);
+    await runLocal('docker', ['pull', '--platform', PLATFORM, image], 240_000);
+    return;
+  } catch {
+    // 直连不行再用镜像站
+  }
+  for (const mirror of MIRRORS) {
+    const qualified = `${mirror.replace(/^https?:\/\//, '')}/library/${image}`;
+    try {
+      progress(`本机从 ${mirror} 拉取 ${image}`);
+      await runLocal('docker', ['pull', '--platform', PLATFORM, qualified], 240_000);
+      await runLocal('docker', ['tag', qualified, image]);
+      return;
+    } catch {
+      // 换下一个镜像源
+    }
+  }
+  throw Object.assign(new Error('目标机和本机都没能拉到镜像'), {
+    exitCode: 3,
+    hint: '三条路：1) 用 --mirror <可用的镜像站> 重试；'
+      + '2) 本机开启代理后重试（Docker 要在 Docker Desktop 的代理设置里配，shell 的 http_proxy 对它不生效）；'
+      + '3) 手动把镜像导入目标机后重试。'
+  });
+}
+
+function transferImage(image, target, progress) {
+  return new Promise((resolve, reject) => {
+    progress(`传输镜像 ${image} 到目标机`);
+    const save = spawn('docker', ['save', image]);
+    const load = spawn('ssh', [
+      '-i', target.key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes',
+      `${target.user}@${target.host}`, 'docker', 'load'
+    ]);
+    save.stdout.pipe(load.stdin);
+    save.stderr.on('data', () => {});
+    load.stderr.on('data', () => {});
+    const failed = error => reject(Object.assign(new Error('镜像传输失败'), {
+      exitCode: 3, detail: error?.message
+    }));
+    save.on('error', failed);
+    load.on('error', failed);
+    load.on('close', code => (code === 0 ? resolve() : failed()));
+  });
+}
+
 function fail(message, hint, exitCode = 2) {
   throw Object.assign(new Error(message), { hint, exitCode });
 }
@@ -108,6 +199,7 @@ async function confirm(target, resources, impact) {
 
 export async function run({ flags }) {
   const json = Boolean(flags.json);
+  if (typeof flags.mirror === 'string' && !MIRRORS.includes(flags.mirror)) MIRRORS.unshift(flags.mirror);
   const result = {
     host: typeof flags.host === 'string' ? flags.host : null,
     os: null,
@@ -216,7 +308,16 @@ fi
     } else {
       if (state === 'missing') {
         await confirm(target, ['caddy:2-alpine'], '从 Docker Hub 下载 Caddy 镜像。');
-        await remote('Caddy 镜像', `docker pull --platform ${PLATFORM} caddy:2-alpine >/dev/null || exit 21`);
+        const pulled = await remote('Caddy 镜像准备', pullScript('caddy:2-alpine'), 900_000);
+        const mode = pulled.get('IMG');
+        if (mode === 'failed') {
+          progress('目标机拉取失败，改用本机拉取后传输');
+          await fetchImageLocally('caddy:2-alpine', progress);
+          await transferImage('caddy:2-alpine', target, progress);
+          result.caddy.transferred = true;
+        } else {
+          progress(`Caddy 镜像 ${mode}`);
+        }
       }
       await remote('Caddy 创建', `
 docker run -d --pull=never --platform ${PLATFORM} --name p7-caddy --restart unless-stopped \\
