@@ -14,5 +14,11 @@
     "start": "node ./bin/p7deploy",
     "help": "node ./bin/p7deploy --help"
   },
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@alicloud/alidns20150109": "^4.6.1",
+    "@alicloud/ecs20140526": "^7.12.0",
+    "@alicloud/openapi-client": "^0.4.15",
+    "@alicloud/vpc20160428": "^7.6.0"
+  }
 }

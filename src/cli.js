@@ -2,7 +2,7 @@ const PROVIDERS = ['aliyun'];
 
 const COMMANDS = [
   ['auth', '保存云厂商凭据（交互输入，不落 shell history）'],
-  ['scan', '只读侦察：域名 / 主机 / 网络 / 安全组 / keypair / 余额'],
+  ['scan', '只读侦察：域名 / 主机 / 网络 / 安全组 / keypair'],
   ['host new', '新建主机（先出 plan，--yes 才执行）'],
   ['host ls', '列出已知主机'],
   ['host rm <id>', '删除主机（--stopped 保盘 / --released 释放）'],
@@ -17,6 +17,11 @@ const COMMANDS = [
   ['prune --local', '清理本地镜像与构建缓存'],
   ['prune --host', '清理目标机上超出保留数的镜像']
 ];
+
+const IMPLEMENTED = {
+  auth: './commands/auth.js',
+  scan: './commands/scan.js'
+};
 
 function help() {
   const width = Math.max(...COMMANDS.map(([name]) => name.length)) + 2;
@@ -71,14 +76,24 @@ export async function cli(argv) {
     process.exit(2);
   }
 
-  const command = positional.join(' ');
-  const known = COMMANDS.some(([name]) => command === name || command.startsWith(`${name.split(' ')[0]} `));
+  const [head, ...rest] = positional;
+  if (!head) {
+    help();
+    return;
+  }
 
+  if (IMPLEMENTED[head]) {
+    const module = await import(IMPLEMENTED[head]);
+    await module.run({ flags, positional: rest, provider });
+    return;
+  }
+
+  const known = COMMANDS.some(([name]) => name === positional.join(' ') || name.startsWith(`${head} `));
   if (!known) {
-    process.stderr.write(`未知命令：${command}\n运行 p7deploy --help 查看可用命令。\n`);
+    process.stderr.write(`未知命令：${positional.join(' ')}\n运行 p7deploy --help 查看可用命令。\n`);
     process.exit(2);
   }
 
-  process.stderr.write(`[p7deploy] 命令 ${command} 尚未实现（provider=${provider}）\n`);
+  process.stderr.write(`[p7deploy] 命令 ${positional.join(' ')} 尚未实现（provider=${provider}）\n`);
   process.exit(3);
 }
