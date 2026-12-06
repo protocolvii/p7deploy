@@ -22,7 +22,7 @@
     "type": "git",
     "url": "git+https://github.com/protocolvii/p7deploy.git"
   },
-  "license": "UNLICENSED",
+  "license": "MIT",
   "dependencies": {
     "@alicloud/alidns20150109": "^4.6.1",
     "@alicloud/ecs20140526": "^7.12.0",

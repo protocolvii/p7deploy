@@ -1,6 +1,7 @@
+import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
-import { homedir } from 'node:os';
+import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { candidateCheck, candidateHint } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
@@ -26,24 +27,60 @@ function options(flags, localOnly) {
   return { host, app, user, key: key.startsWith('~/') ? join(homedir(), key.slice(2)) : key };
 }
 
-async function pruneLocal(app, keep, apply, result) {
-  const list = await local('docker', ['image', 'ls', '--no-trunc', '--filter',
-    'label=p7deploy.app' + (app ? '=' + app : ''), '--format', '{{json .}}']);
+function approvePrune(flags, result, plan, snapshot) {
+  if (flags.apply !== true) return;
+  const token = createHash('sha256').update(JSON.stringify([plan, snapshot])).digest('hex');
+  if (flags['approve-plan'] !== token) {
+    result.plan = { ...plan, token };
+    fail('请核对清理计划后使用 --apply --approve-plan ' + token + ' 执行。', 2);
+  }
+}
+
+async function pruneLocal(app, keep, flags, result) {
+  const list = await local('docker', ['image', 'ls', '--no-trunc', '--format', '{{json .}}']);
   const groups = new Map();
+  const metadata = new Map();
   for (const line of list.split('\n').filter(Boolean)) {
     const { Repository: repository, Tag: tag, ID: imageId } = JSON.parse(line);
-    if (!appName.test(repository) || (app && app !== repository) || !/^rel-[a-z0-9_.-]+$/.test(tag)) continue;
-    const ref = repository + ':' + tag;
-    const [id, owner] = (await local('docker', ['image', 'inspect', '-f',
-      '{{.Id}} {{index .Config.Labels "p7deploy.app"}}', ref])).split(' ');
-    if (id !== imageId || owner !== repository) continue;
-    if (!groups.has(owner)) groups.set(owner, []);
-    groups.get(owner).push({ ref, imageId, tag });
+    if (!/^sha256:[a-f0-9]{64}$/.test(imageId)) continue;
+    if (!metadata.has(imageId)) {
+      metadata.set(imageId, JSON.parse(await local('docker', ['image', 'inspect', '-f', '{{json .}}', imageId])));
+    }
+    const info = metadata.get(imageId);
+    const label = info.Config?.Labels?.['p7deploy.app'];
+    const fallback = /^rel-[\w.-]+$|^[a-z]+-[0-9a-f]{8}$/.test(tag) && appName.test(repository);
+    const owner = appName.test(label ?? '') ? label : fallback ? repository : null;
+    if (!owner || (app && app !== owner)) continue;
+    const ref = tag === '<none>' || repository === '<none>' ? imageId : repository + ':' + tag;
+    if (!groups.has(owner)) groups.set(owner, new Map());
+    const images = groups.get(owner);
+    if (!images.has(imageId)) images.set(imageId, { created: info.Created, refs: new Set() });
+    images.get(imageId).refs.add(ref);
+  }
+  const containers = await local('docker', ['ps', '-aq']);
+  const protectedIds = new Set();
+  const state = await readFile('.p7deploy/state.json', 'utf8').then(JSON.parse).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (state?.current?.image_id) protectedIds.add(state.current.image_id);
+  for (const host of Object.values(await readHosts())) {
+    for (const project of host.projects ?? []) {
+      if (project.imageId) protectedIds.add(project.imageId);
+    }
+  }
+  for (const id of containers.split('\n').filter(Boolean)) {
+    protectedIds.add(await local('docker', ['inspect', '-f', '{{.Image}}', id]));
   }
   result.images = [...groups.values()].flatMap(items =>
-    items.sort((a, b) => b.tag.localeCompare(a.tag)).slice(keep));
+    [...items].sort(([aId, a], [bId, b]) => b.created.localeCompare(a.created) || aId.localeCompare(bId))
+      .slice(keep).filter(([id]) => !protectedIds.has(id))
+      .flatMap(([imageId, item]) => [...item.refs].sort().map(ref => ({ ref, imageId }))));
   result.buildCache = '计划清理 buildx 缓存';
-  if (!apply) return;
+  approvePrune(flags, result, { command: 'prune --local', account: userInfo().username,
+    resources: { images: result.images, buildCache: result.buildCache },
+    impact: '删除本地镜像和未使用的构建缓存。', estimatedCost: 0 });
+  if (flags.apply !== true) return;
 
   result.removed = [];
   for (const { ref, imageId } of result.images) {
@@ -421,8 +458,24 @@ async function remoteCommand(command, target, flags, keep, result) {
     return fields;
   };
   if (command === 'prune') {
-    const fields = await execute('lock\nsnapshot\n' +
-      'keep=' + keep + '\napply=' + (flags.apply ? 'yes' : 'no') + '\n' + pruneHostScript);
+    const prefix = 'lock\nsnapshot\nkeep=' + keep + '\n' + String.raw`
+fingerprint=$({
+  printf '%s\n' "$current" "${'$'}{versions[@]}"
+  for version in "${'$'}{versions[@]}"; do
+    for path in "$releases/$version/image_id" "$releases/$version/committed"; do
+      if [ -f "$path" ]; then sha256sum -- "$path"; fi
+    done
+  done
+} | sha256sum)
+`;
+    const preview = await execute(prefix + 'printf "PLAN_SNAPSHOT=%s\\n" "$fingerprint"\napply=no\n' + pruneHostScript);
+    const releases = [...preview].filter(([key]) => key.startsWith('RELEASE_'));
+    if (releases.length) approvePrune(flags, result, { command: 'prune --host', account: target.user,
+      host: target.host, resources: { app: target.app, releases: releases.map(([, value]) => value) },
+      impact: '删除超出保留窗口的远端发布记录和对应镜像。', estimatedCost: 0 }, preview.get('PLAN_SNAPSHOT'));
+    const fields = flags.apply === true && releases.length ? await execute(prefix +
+      '[ "$fingerprint" = ' + quote(preview.get('PLAN_SNAPSHOT')) + ' ] || exit 33\napply=yes\n' +
+      pruneHostScript) : preview;
     result.releases = [];
     result.removed = [];
     for (const [key, value] of fields) {
@@ -526,7 +579,7 @@ export async function run({ flags, positional, head }) {
     const target = options(flags, localOnly);
     result.app = target.app ?? null;
     if (head === 'prune') result.apply = flags.apply === true;
-    if (localOnly) await pruneLocal(target.app, keep, result.apply, result);
+    if (localOnly) await pruneLocal(target.app, keep, flags, result);
     else await remoteCommand(head, target, flags, keep, result);
     result.ok = true;
   } catch (error) {
@@ -541,7 +594,7 @@ export async function run({ flags, positional, head }) {
 // 实现说明
 // rollback 从 current 找前一版，运行中先审批。主机锁内复核快照，验收通过后原子更新 current。
 // purge 先保存 DNS 删除依据，再移除容器、撤站及删数据。对账 DNS 后更新两份主机清单。
-// prune --local 按 label 认领后筛选发布 tag，跳过占用镜像，另清理 buildx 缓存。
+// prune --local 按 label 或发布 tag 认领，跳过占用镜像，另清理 buildx 缓存。
 // prune --host 按发布清单保留 current 和历史窗口，保护其他发布引用的镜像。
 // 清理默认预览，执行时使用非强制删除。中断后可重做清理并重新生成批准计划。
 // 真机核对 Compose 和 Caddy 行为、探测工具、Docker 镜像引用，以及 DNS 权限和记录对账。

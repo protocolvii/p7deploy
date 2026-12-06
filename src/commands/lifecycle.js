@@ -273,7 +273,7 @@ export async function run({ flags, head: command }) {
         states[result.state]
       ].join('\n');
     } else {
-      if ((command === 'stop' && active) || (command === 'down' && (active || site))) {
+      if ((command === 'stop' && active) || (command === 'down' && (containers.length || site))) {
         const plan = {
           command, account: target.user, host: target.host,
           resources: { app: target.app, containers: containers.map(({ id, name }) => ({ id, name })),

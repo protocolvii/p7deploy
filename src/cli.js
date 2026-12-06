@@ -39,16 +39,16 @@ const PARAMS = {
   'host ls': ['--json'],
   'host rm': ['<name|id>', '--stopped', '--released', '--yes', '--approve-plan <token>', '--json'],
   bootstrap: ['--host <ip>', '--mirror <url 或 prefix:url>', '--json'],
-  deploy: ['--host <ip>', '--image <ref>', '--app <name>', '--domain <fqdn>', '--base-domain <zone>',
+  deploy: ['--host <ip>', '--image <ref> | --build', '--dockerfile <path>', '--context <dir>', '--tag <tag>', '--env <name>', '--build-timeout <seconds>', '--app <name>', '--domain <fqdn>', '--base-domain <zone>',
     '--no-dns', '--approve-plan <token>', '--forget-candidate', '--force', '--json'],
   status: ['--host <ip>', '--app <name>', '--json'],
   rollback: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
-  stop: ['--host <ip>', '--app <name>', '--json'],
+  stop: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
   start: ['--host <ip>', '--app <name>', '--json'],
   down: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
   'rm --purge': ['--host <ip>', '--app <name>', '--purge', '--approve-plan <token>', '--json'],
-  'prune --local': ['--apply', '--json'],
-  'prune --host': ['--host <ip>', '--app <name>', '--apply', '--keep <n>', '--json']
+  'prune --local': ['--apply', '--approve-plan <token>', '--json'],
+  'prune --host': ['--host <ip>', '--app <name>', '--apply', '--approve-plan <token>', '--keep <n>', '--json']
 };
 
 function help() {
@@ -91,7 +91,7 @@ function commandHelp(name) {
 
 function parse(argv) {
   const flags = Object.create(null);
-  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate', 'force']);
+  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate', 'force', 'build']);
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];

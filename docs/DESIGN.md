@@ -1,16 +1,15 @@
 # p7deploy 设计方案
 
 > 状态：已实现。命令集全部落地，并在真实阿里云环境完成端到端验证。
-> 实现与本稿有出入的地方，以实现和 `skills/p7deploy/SKILL.md` 为准；本文件保留设计动机与决策记录。
 
-本文件描述一套「把本地已构建好的前端镜像发布到阿里云 ECS 并上线」的 CLI + skill。
-面向不懂云的用户，由 agent 驱动完成。
+本文件描述一套「把本地已有或由项目构建的 Web 镜像发布到阿里云 ECS 并上线」的 CLI + skill。
+面向不熟悉云部署的用户。
 
 ## 1. 范围与边界
 
-**做**：从「镜像已就绪」到「域名可访问」，以及上线后的启停/删除/清理。
+**做**：从「项目或镜像已就绪」到「域名可访问」，以及上线后的启停/删除/清理。
 
-**不做**：代码构建、打包、测试、CI 配置。这些属于代码侧。
+支持调用项目已有构建流程，把可验证的 Web 产物制成 linux/amd64 镜像；项目负责构建配置、依赖、应用测试与 CI；目标机只运行发布产物。
 本工具在部署侧的输入是两个值：
 
 - `app`：应用名。**唯一性范围 = 单台主机内的 `/srv/` 目录名**，只允许 `[a-z0-9-]`，长度 2–40。
@@ -27,14 +26,14 @@ p7deploy host new                 新建 ECS（先出 plan，--yes 才执行）
 p7deploy host ls                  列出已知主机
 p7deploy host rm <id>             删除主机（--stopped 保盘 / --released 释放，分开）
 p7deploy bootstrap --host H       初始化目标机（网络、docker、caddy）
-p7deploy deploy --host H --image I  上传 + 起容器 + 配站点 + 验收
+p7deploy deploy --host H --app A (--image I | --build)  本地准备镜像 + 发布
 p7deploy status --host H          当前部署状态
 p7deploy rollback --host H        回到上一个已提交的发布
 p7deploy stop|start --host H      暂停 / 恢复运行
 p7deploy down --host H            撤站点、停容器，保留可恢复清单与 data
 p7deploy rm --host H --purge      移除部署并删除 data、站点、自建 DNS
-p7deploy prune --local [--all]    清理本地镜像与构建缓存
-p7deploy prune --host H           清理目标机上超出保留数的镜像
+p7deploy prune --local [--apply --approve-plan TOKEN]    清理本地镜像与构建缓存
+p7deploy prune --host H [--apply --approve-plan TOKEN] 清理目标机上超出保留数的镜像
 ```
 
 **输出约定**：stdout 只输出结构化结果（`--json` 给稳定 schema），进度和日志走 stderr。
@@ -60,8 +59,8 @@ scan
  └─ 无 → 标为「访问入口待办」，给出应填的 A 记录并停在此状态
 ```
 
-四问上限只约束**正常路径的偏好采集**。所有会花钱或会停服的动作必须先生成 plan，
-绑定账户、资源、影响和预估费用，用户批准**这一份 plan** 后才执行。
+四问上限只约束**正常路径的偏好采集**。所有会花钱、停服或删除的动作必须先生成 plan，
+绑定账户、资源、影响和预估费用，用户批准**这一份 plan** 后才执行。其余步骤自动执行。
 
 ## 4. 主机侧规范
 
@@ -150,6 +149,12 @@ scan
 
 **磁盘预留按镜像归档大小 ×2 估算**（load 解压 + 保留旧版峰值），2GB 只是下限。
 
+### 6.1 本地构建
+
+`--build` 优先使用 `--dockerfile`，其次是项目根的 Dockerfile 和 build/Dockerfile。零配置仅支持带 build script 的静态项目，优先采用 Vite 的静态 outDir，否则从 dist 和 build 中识别唯一输出。根据锁文件安装依赖，运行项目构建，校验 HTML 和 JS/CSS，再用临时上下文打包。
+
+默认镜像引用为 `<app>:<env>-<sha>`，环境默认为 prod，非 Git 项目使用时间戳。`--tag` 可覆盖，`--build-timeout` 以秒指定各构建阶段超时，默认 1200 秒。构建后用完整 image ID 在本机启动临时容器，探测首页、静态资源、SPA 回落和缺失资源。停服计划绑定完整 image ID，批准时通过 `--image` 继续使用已构建的镜像。
+
 ## 7. bootstrap（目标机初始化）
 
 ```
@@ -232,8 +237,8 @@ DNS 删除成功或确认不存在后才清掉 pending 记录；任何一步失�
 
 保留数统一为「当前 + 前 2 个」，**本地和远端分开执行，认领方式不同**：
 
-- **本地镜像**：build 时打 label `p7deploy.app=<app>`，清理只删带 label 且超出保留数的。
-  被容器引用的删不掉，跳过并提示。绝不按 tag 前缀扫全机。
+- **本地镜像**：build 时打 label `p7deploy.app=<app>`，清理优先按 label 认领，也匹配 `<app>:rel-*` 和 `<app>:<env>-<8位十六进制>`。清理超出保留窗口、未被容器引用且未被本地发布记录保护的镜像。
+  被容器引用的删不掉，跳过并提示。
 - **本地构建缓存**：单独一项，`docker buildx prune`。缓存经常比镜像还大。
 - **本地 save 的 tar**：传完立即删。
 - **远端镜像**：按 `/srv/<app>/releases/` 认领，只删本项目且不在保留窗口内的。
@@ -249,7 +254,7 @@ DNS 删除成功或确认不存在后才清掉 pending 记录；任何一步失�
 - 读取顺序：`ALIBABA_CLOUD_ACCESS_KEY_ID` / `_SECRET` / `_SECURITY_TOKEN` → 上述文件。
   STS 场景下 secret 与 token 必须同时提供。
 - `p7deploy auth` 只交互输入，不提供 `--secret` 参数（否则进 shell history 与进程列表）。
-- 该命令由用户本人在自己的终端执行，agent 不代跑。
+- 该命令由用户本人在自己的终端执行。
 - 用户若在对话中直接发送 AK：不回显、不写日志，提示**立即去阿里云撤销并重建**；
   若确需落盘，明确告知这是临时措施。
 - 执行前先确认账户与权限，把「缺权 / 凭据过期 / 未开通 / 余额不足 / 无资源」分开报告。
@@ -267,7 +272,6 @@ DNS 删除成功或确认不存在后才清掉 pending 记录；任何一步失�
 ## 13. 待定
 
 - 多环境（staging/prod）落在同一台主机还是分开：目前按「同主机、不同 app 目录」设计。
-- `p7deploy auth` 在 Codex 沙箱外写 `~/.p7deploy` 会触发审批，属预期行为。
 
 ## 修订记录
 

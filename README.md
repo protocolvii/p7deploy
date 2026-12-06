@@ -1,6 +1,6 @@
 # p7deploy
 
-p7deploy 是面向支持 Agent Skills 的客户端的阿里云发布技能。装好后，在项目里说「帮我上线这个镜像」，客户端就会调用 p7deploy CLI，把本地已构建的 Docker 镜像发布到 ECS，并配置域名和 HTTPS。也可以用它查看发布状态、回滚或下线。
+p7deploy 是面向支持 Agent Skills 的客户端的阿里云发布技能。装好后，在项目里说「帮我上线这个镜像」，客户端就会调用 p7deploy CLI，把本地已有或由项目构建的 Docker 镜像发布到 ECS，并配置域名和 HTTPS。也可以用它查看发布状态、回滚或下线。
 
 ## 安装
 
@@ -16,11 +16,13 @@ p7deploy --help
 
 ## 使用
 
-准备好本地 Docker 和 `linux/amd64` 镜像，应用须监听 `0.0.0.0:8080`。首次使用前，请本人在终端运行 `p7deploy auth`，交互录入具备 ECS、VPC 和 DNS 权限的阿里云凭据。
+准备好本地 Docker，应用须监听 `0.0.0.0:8080`。首次使用前，请本人在终端运行 `p7deploy auth`，交互录入具备 ECS、VPC 和 DNS 权限的阿里云凭据。
 
 > 帮我把本地镜像 `myapp:tag` 上线到阿里云，域名用 `app.example.com`。
 
-会产生费用或导致停服的操作，需要先查看计划并明确确认。
+`p7deploy deploy --host 203.0.113.10 --app shop --build` 可在当前项目中构建后发布。
+
+花钱、停服或删除需要先查看计划并明确确认，其余步骤自动执行。
 
 ## 仓库结构
 

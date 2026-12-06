@@ -16,8 +16,11 @@ if [ -f /srv/${app}/dns.json ]; then printf 'DNS=%s\\n' "$(cat /srv/${app}/dns.j
 }
 
 // 撤销一条由本工具创建的解析记录：按登记的 recordId 核对值一致才删。
-export async function revokeDns(target, app, dnsClient) {
+export async function revokeDns(target, app, dnsClient, expected) {
   const meta = await readDnsMeta(target, app);
+  if (expected && JSON.stringify(meta) !== JSON.stringify(expected)) {
+    return { removed: false, reason: '解析登记已变化' };
+  }
   if (!meta?.recordId) return { removed: false, reason: '没有已登记的解析记录' };
   // 保留登记，以便后续部署仍能识别这条用户解析。
   if (meta.created !== true) return { removed: false, reason: '这条解析不是本工具创建的，保留' };

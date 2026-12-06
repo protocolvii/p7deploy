@@ -1,6 +1,8 @@
+import { buildImage } from '../build.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { Resolver } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,6 +24,25 @@ const sameIP = (a, b) => normalizedIP(a) === normalizedIP(b);
 
 function fail(message, exitCode = 3) {
   throw Object.assign(new Error(message), { exitCode });
+}
+
+// 优先比较完整 ID。跨机加载会重写 ID，此时比对层列表和影响运行的配置。
+const IMAGE_FIELDS = ['Entrypoint', 'Cmd', 'Env', 'WorkingDir', 'User'];
+const imageValue = value => (value === undefined || value === '' ? null : value);
+
+function sameImage(metadata, remoteId, layersJson, configJson) {
+  if (remoteId === metadata.Id) return true;
+  let layers;
+  let config;
+  try {
+    layers = JSON.parse(layersJson);
+    config = JSON.parse(configJson);
+  } catch {
+    return false;
+  }
+  if (JSON.stringify(layers) !== JSON.stringify(metadata.RootFS?.Layers ?? null)) return false;
+  return IMAGE_FIELDS.every(field =>
+    JSON.stringify(imageValue(config?.[field])) === JSON.stringify(imageValue(metadata.Config?.[field])));
 }
 
 const lock = `mkdir -p /srv/.p7deploy
@@ -74,9 +95,13 @@ function options(flags) {
   const domain = textFlag(flags.domain)?.toLowerCase().replace(/\.$/, '') ?? null;
   const { user = 'root', key = '~/.ssh/p7deploy_ed25519' } = flags;
   if (!host || !isIP(host) || host.includes('%')) fail('--host 必须提供目标机 IP。', 2);
-  if (flags['forget-candidate'] !== true && (!image || !image.split('/').at(-1).includes(':') ||
+  if (flags.build === true && flags.image !== undefined) fail('--image 与 --build 互斥。', 2);
+  if (flags.build === true && flags['approve-plan'] !== undefined) {
+    fail('批准构建后的发布计划时，请用计划中的 --image 替换 --build。', 2);
+  }
+  if (flags['forget-candidate'] !== true && flags.build !== true && (!image || !image.split('/').at(-1).includes(':') ||
       !/^[a-zA-Z0-9][a-zA-Z0-9._/:\[\]-]*:[\w][\w.-]{0,127}$/.test(image))) {
-    fail('--image 必须提供带 tag 的本地镜像。', 2);
+    fail('请提供 --build 或带 tag 的本地镜像 --image。', 2);
   }
   if (!/^[a-z0-9-]{2,40}$/.test(app ?? '')) fail('--app 必须为 2–40 个小写字母、数字或连字符。', 2);
   const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
@@ -214,16 +239,32 @@ export async function run({ flags }) {
   let cleanupCandidate;
   try {
     const target = options(flags);
-    const { host, user, image, app } = target;
+    const { host, user, app } = target;
+    let { image } = target;
     const dir = `/srv/${app}`;
     const candidate = `${dir}/releases/candidate`;
     if (flags['forget-candidate'] === true) {
-      await runScript(target, `${lock}
+      const read = `if [ -f "${candidate}" ]; then printf 'DIGEST=%s\\n' "$(sha256sum -- "${candidate}" | cut -d ' ' -f 1)"; fi`;
+      const fields = await runScript(target, `${lock}\n${read}`);
+      const digest = fields.get('DIGEST');
+      if (digest) {
+        const plan = { command: 'deploy --forget-candidate', account: user, host,
+          resources: { app, candidate, digest }, impact: '删除未完成发布的候选标记。', estimatedCost: 0 };
+        const token = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+        if (flags['approve-plan'] !== token) {
+          result.plan = { ...plan, token };
+          fail(`请核对计划后使用 --approve-plan ${token} 执行。`, 2);
+        }
+        await runScript(target, `${lock}
+[ "$(sha256sum -- "${candidate}" | cut -d ' ' -f 1)" = ${quote(digest)} ]
 rm -f -- "${candidate}"`);
+      }
       const message = '已清除废弃的候选标记';
       process.stdout.write((flags.json ? JSON.stringify({ host, app, message }) : message) + '\n');
       return;
     }
+    const built = flags.build === true ? await buildImage(app, flags) : null;
+    if (built) result.image = image = built.tag;
     const checkCandidate = `${candidateCheck}
 check_candidate "${candidate}" || exit 24`;
     let domain = target.domain;
@@ -267,18 +308,15 @@ check_candidate "${candidate}" || exit 24`;
 
     let metadata;
     try {
-      metadata = JSON.parse(await local('docker', ['image', 'inspect', '--format', '{{json .}}', image]));
+      metadata = built?.metadata ?? JSON.parse(await local('docker', ['image', 'inspect', '--format', '{{json .}}', image]));
     } catch {
       fail('无法检查本地镜像，请核对 --image 和 Docker 状态。', 2);
     }
-    const { Id: imageId, Os: os, Architecture: arch, RootFS: rootFs } = metadata;
+    const { Id: imageId, Os: os, Architecture: arch } = metadata;
     if (os !== 'linux' || arch !== 'amd64' || !/^sha256:[a-f0-9]{64}$/.test(imageId)) {
       fail('本地镜像必须是 linux/amd64，且具有完整的 image ID。', 2);
     }
     result.imageId = imageId;
-    // 跨机传输会重写 config，顶层 Id 会变，层 digest 不变，用它判断是不是同一份内容。
-    const layers = (rootFs?.Layers || []).join(',');
-
     const ts = new Date().toISOString().replace(/[-:.]/g, '').toLowerCase() + '-' + randomBytes(4).toString('hex');
     const tag = `${app}:rel-${ts}`;
     const release = `${dir}/releases/${ts}`;
@@ -286,7 +324,7 @@ check_candidate "${candidate}" || exit 24`;
     const site = domain ? siteFile(app, domain) : null;
     const sitePath = `/etc/caddy/sites/${app}.caddy`;
     const project = /^[a-z0-9]/.test(app) ? app : `p7_${app}`;
-    const running = `docker ps --no-trunc --filter label=com.docker.compose.project=${project} --format '{{.ID}}' | sort`;
+    const existingContainers = `docker ps -a --no-trunc --filter label=com.docker.compose.project=${project} --format '{{.ID}}' | sort`;
     const siteGuard = domain ? `
 if [ -L "${sitePath}" ]; then exit 20; fi
 if [ -e "${sitePath}" ]; then
@@ -302,15 +340,16 @@ fi` : '';
 ${lock}
 ${checkCandidate}
 ${siteGuard}
-ids=$(${running})
+ids=$(${existingContainers})
 printf 'RUNNING=%s\\n' "$(tr '\\n' ' ' <<< "$ids")"
 if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\nREUSE_ID=%s\\n' ${imageId}; fi
 cur=$(cat ${dir}/releases/current 2>/dev/null || true)
-if [ -n "$cur" ] && [ -f "${dir}/releases/$cur/image_id" ]; then
+if ! docker image inspect ${imageId} >/dev/null 2>&1 && [ -n "$cur" ] && [ -f "${dir}/releases/$cur/image_id" ]; then
   prev=$(cat "${dir}/releases/$cur/image_id")
-  if [ "$(docker image inspect -f '{{join .RootFS.Layers ","}}' "$prev" 2>/dev/null)" = ${quote(layers)} ]; then
-    printf 'CACHED=yes\\nREUSE_ID=%s\\n' "$prev"
-  fi
+  [[ "$prev" =~ ^sha256:[a-f0-9]{64}$ ]] || exit 25
+  printf 'PREV_ID=%s\\n' "$prev"
+  printf 'PREV_LAYERS=%s\\n' "$(docker image inspect -f '{{json .RootFS.Layers}}' "$prev")"
+  printf 'PREV_CONFIG=%s\\n' "$(docker image inspect -f '{{json .Config}}' "$prev")"
 fi
 if [ -f ${dir}/owner.json ]; then printf 'OWNER=%s\\n' "$(cat ${dir}/owner.json)"; fi
 `);
@@ -326,23 +365,33 @@ if [ -f ${dir}/owner.json ]; then printf 'OWNER=%s\\n' "$(cat ${dir}/owner.json)
       dnsPrincipal = credentials?.accessKeyId;
       record = await dnsRecord(dns, domain, host);
     }
-    if (active) {
+    const previous = record ? await readDnsMeta(target, app) : null;
+    const oldDns = previous?.domain && previous.domain !== domain ? previous : null;
+    if (active || oldDns || flags['approve-plan'] !== undefined) {
       const plan = {
-        account: user, host, resources: { app, containers: active.split(' '), image, imageId, domain,
+        account: user, host, resources: { app, containers: active.split(' ').filter(Boolean), image, imageId, domain, oldDns,
           dns: record ? { zone: record.zone, rr: record.rr, type: record.type, recordId: record.existing ?? null } : null },
-        impact: '强制重建运行中的容器，应用可能短暂中断。',
+        impact: [active && '替换现有容器，运行中的服务可能短暂中断。',
+          oldDns && '清理旧域名登记及符合条件的自建解析。'].filter(Boolean).join(' '),
         estimatedCost: '不创建付费资源，流量按现有套餐计费。'
       };
       const token = createHash('sha256').update(JSON.stringify([plan, dnsPrincipal])).digest('hex');
       if (flags['approve-plan'] !== token) {
         result.plan = { ...plan, token };
         progress(JSON.stringify(result.plan, null, 2));
-        fail(`部署会中断现有服务，请核对计划后用 --approve-plan ${token} 执行。`, 2);
+        fail(`请核对部署计划后用 --approve-plan ${token} 执行。${built ? ` 请用 --image ${image} 替换 --build，沿用已构建的镜像。` : ''}`, 2);
       }
     }
 
-    const cached = snapshot.get('CACHED') === 'yes';
-    const reuseId = snapshot.get('REUSE_ID') || imageId;
+    let cachedId = snapshot.get('CACHED') === 'yes' ? imageId : null;
+    if (!cachedId) {
+      const prevId = snapshot.get('PREV_ID');
+      if (prevId && sameImage(metadata, prevId, snapshot.get('PREV_LAYERS'), snapshot.get('PREV_CONFIG'))) {
+        cachedId = prevId;
+      }
+    }
+    const cached = Boolean(cachedId);
+    const reuseId = cachedId || imageId;
     if (!cached) {
       progress(`传输镜像 ${image} 到目标机`);
       await local('docker', ['image', 'tag', imageId, tag]);
@@ -356,11 +405,15 @@ if [ -f ${dir}/owner.json ]; then printf 'OWNER=%s\\n' "$(cat ${dir}/owner.json)
     }
     const verified = await remote('镜像核对', `
 ${cached ? `docker image tag ${reuseId} ${tag}` : ''}
-[ "$(docker image inspect -f '{{join .RootFS.Layers ","}}' ${tag})" = ${quote(layers)} ]
 printf 'REMOTE_ID=%s\\n' "$(docker image inspect -f '{{.Id}}' ${tag})"
+printf 'REMOTE_LAYERS=%s\\n' "$(docker image inspect -f '{{json .RootFS.Layers}}' ${tag})"
+printf 'REMOTE_CONFIG=%s\\n' "$(docker image inspect -f '{{json .Config}}' ${tag})"
 `);
     const remoteImageId = verified.get('REMOTE_ID');
     if (!remoteImageId) fail('镜像核对失败。', undefined, 3);
+    if (!sameImage(metadata, remoteImageId, verified.get('REMOTE_LAYERS'), verified.get('REMOTE_CONFIG'))) {
+      fail('目标机上的镜像与本地不一致：层或运行配置不同。', undefined, 3);
+    }
     result.deployedImageId = remoteImageId;
     progress(`镜像 ${image} 已与本地一致（${imageId}）`);
 
@@ -377,7 +430,7 @@ else compose=(docker-compose); fi`;
 ${lock}
 ${checkCandidate}
 ${siteGuard}
-ids=$(${running})
+ids=$(${existingContainers})
 [ "$(xargs <<< "$ids")" = ${quote(active)} ] || exit 23
 mkdir -p "${dir}/data" "${dir}/logs" "${dir}/releases"
 printf '%s\n' ${quote(ownerId)} > ${dir}/owner.json
@@ -406,14 +459,16 @@ printf 'ID=%s\\n' "$id"
 
     if (record) {
       // 换了域名：先撤销上一条由本工具创建的解析，避免留孤儿记录。
-      const previous = await readDnsMeta(target, app);
+      if (JSON.stringify(await readDnsMeta(target, app)) !== JSON.stringify(previous)) {
+        fail('旧域名登记已变化，请重新部署。', 2);
+      }
       if (previous?.domain && previous.domain !== domain) {
         if (previous.created !== true) {
           await remote('清理旧域名登记', `${guard}
 rm -f -- "${dir}/dns.json"`);
           result.warnings.push('旧域名是用户自建解析，未改动');
         } else {
-          const revoked = await revokeDns(target, app, dns);
+          const revoked = await revokeDns(target, app, dns, previous);
           if (revoked.removed) progress(`已撤销旧域名解析 ${previous.domain}`);
           else if (revoked.reason) result.warnings.push(`旧域名解析未撤销：${revoked.reason}`);
         }
@@ -552,11 +607,20 @@ rm -f "${candidate}"
         if (!entry) return;
         entry.projects = Array.isArray(entry.projects) ? entry.projects : [];
         const existing = entry.projects.find(item => item.app === app);
-        if (existing) existing.domain = domain;
-        else entry.projects.push({ app, domain });
+        if (existing) Object.assign(existing, { domain, imageId });
+        else entry.projects.push({ app, domain, imageId });
       });
     } catch {
       result.warnings.push('主机清单里的项目记录没有更新。');
+    }
+    try {
+      await mkdir('.p7deploy', { recursive: true });
+      const state = '.p7deploy/state-' + ts + '.tmp';
+      await writeFile(state, JSON.stringify({ app, host, domain, current: { image_id: imageId, tag: image, ts } }) + '\n',
+        { flag: 'wx' });
+      await rename(state, '.p7deploy/state.json');
+    } catch {
+      result.warnings.push('项目发布状态没有更新。');
     }
     result.ready = true;
     if (!flags.json) {

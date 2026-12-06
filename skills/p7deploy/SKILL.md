@@ -1,11 +1,11 @@
 ---
 name: p7deploy
-description: "用 p7deploy 将本地已构建的 Docker Web 镜像发布到阿里云 ECS，配置域名和 HTTPS。用户说「帮我把这个上线」「部署到阿里云」「发布到服务器」「买台服务器放上去」「绑域名」或「换域名」时使用。Use when shipping a built web image to a cloud host with a domain, or when asked to go live, deploy to Alibaba Cloud ECS, set up a server for a Docker image, or attach or change a domain."
+description: "用 p7deploy 将本地已有或由项目构建的 Docker Web 镜像发布到阿里云 ECS，配置域名和 HTTPS。用户说「帮我把这个上线」「部署到阿里云」「发布到服务器」「买台服务器放上去」「绑域名」或「换域名」时使用。Use when shipping a built web image to a cloud host with a domain, or when asked to go live, deploy to Alibaba Cloud ECS, set up a server for a Docker image, or attach or change a domain."
 ---
 
 # p7deploy
 
-本技能调用 `p7deploy` CLI，将本地已构建的 Docker 镜像发布到阿里云 ECS，配置域名和 HTTPS，并管理发布的生命周期。
+本技能调用 `p7deploy` CLI，将本地已有或由项目构建的 Docker 镜像发布到阿里云 ECS，配置域名和 HTTPS，并管理发布的生命周期。
 
 命令和参数：每条命令的完整参数用 `p7deploy <命令> --help` 查。
 
@@ -24,12 +24,11 @@ description: "用 p7deploy 将本地已构建的 Docker Web 镜像发布到阿�
 
 ## 边界
 
-本工具**不构建镜像、不改代码、不碰 DNS 之外的服务配置**。
-构建是调用方的事：先有 `myapp:tag`，再来部署。
+有镜像用 `--image`，没有就加 `--build`。零配置只支持静态站点和 SPA，SSR 与服务端项目要自带 Dockerfile。
 
 ## 开始前必须问清四件事
 
-1. **镜像是哪个**（本地必须存在，且是 `linux/amd64`）
+1. **镜像来源**（已有本地 `linux/amd64` 镜像或当前项目构建）
 2. **有没有阿里云 AK**（没有就停，见下）
 3. **用哪台主机**（已有 / 新开）
 4. **域名怎么来**（自动生成 / 用户指定 / 不用域名）
@@ -74,9 +73,9 @@ p7deploy auth
 - **「我已经有台 ECS，公网 IP 是 `203.0.113.10`，把 `shop:prod-a1b2c3` 放上去，域名用 `shop.example.com`。」** → 用 `p7deploy host ls` 核对已知主机。主机需要初始化时，用 `p7deploy bootstrap --host 203.0.113.10` 做接入检查和初始化。主机已就绪且域名可用时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain shop.example.com` 发起发布。
 - **「上次部署的商城，版本不变，域名换成 `store.example.com`。」** → 从项目档案确认原主机、应用名和镜像引用。比如用 `p7deploy status --host 203.0.113.10 --app shop` 核对当前发布，确认本地镜像 ID 与当前版本一致。新域名符合下文规则时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain store.example.com` 发起换域名。若 CLI 返回停服计划，等用户明确同意后再确认执行。
 
-### 带成本或停服的动作
+### 需要确认的动作
 
-`host new`、`deploy`（容器已在跑）、`stop`、`down`、`rm --purge`、`host rm` 都会先出计划。
+花钱、停服或删除需要先确认计划，其余步骤自动执行。
 **把计划里的账户、资源、影响和预估费用讲给用户，等他明确同意，再按命令提示的方式确认执行。** 不要自己批准。
 
 ### 主机规格
