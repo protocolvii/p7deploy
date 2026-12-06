@@ -260,7 +260,7 @@ export async function run({ flags, head: command }) {
       if (containers.length > 1) result.warnings.push('项目存在多个容器，状态详情优先显示运行中的容器。');
       result.state = fields.get('RUNNING') === 'yes' ? 'running' : containers.length ? 'stopped' : 'undeployed';
       if (target.domain) {
-        const code = await local('curl', ['-q', '-sI', '-m', '10', '-o', '/dev/null',
+        const code = await local('curl', ['-q', '--noproxy', '*', '-sI', '-m', '10', '-o', '/dev/null',
           '-w', '%{http_code}', `https://${target.domain}/`]).catch(() => null);
         if (/^[1-5]\d\d$/.test(code ?? '')) result.domain.code = code;
         else result.warnings.push('HTTPS 探测失败，未取得状态码。');

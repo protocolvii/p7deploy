@@ -248,7 +248,14 @@ fi` : '';
 ${siteGuard}
 ids=$(${running})
 printf 'RUNNING=%s\\n' "$(tr '\\n' ' ' <<< "$ids")"
-if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\n'; fi
+if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\nREUSE_ID=%s\\n' ${imageId}; fi
+cur=$(cat ${dir}/releases/current 2>/dev/null || true)
+if [ -n "$cur" ] && [ -f "${dir}/releases/$cur/image_id" ]; then
+  prev=$(cat "${dir}/releases/$cur/image_id")
+  if [ "$(docker image inspect -f '{{join .RootFS.Layers ","}}' "$prev" 2>/dev/null)" = ${quote(layers)} ]; then
+    printf 'CACHED=yes\\nREUSE_ID=%s\\n' "$prev"
+  fi
+fi
 `);
     const active = snapshot.get('RUNNING')?.trim() ?? '';
     let dnsPrincipal;
@@ -273,6 +280,7 @@ if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\n';
     }
 
     const cached = snapshot.get('CACHED') === 'yes';
+    const reuseId = snapshot.get('REUSE_ID') || imageId;
     if (!cached) {
       progress(`传输镜像 ${image} 到目标机`);
       await local('docker', ['image', 'tag', imageId, tag]);
@@ -285,7 +293,7 @@ if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\n';
       }
     }
     const verified = await remote('镜像核对', `
-${cached ? `docker image tag ${imageId} ${tag}` : ''}
+${cached ? `docker image tag ${reuseId} ${tag}` : ''}
 [ "$(docker image inspect -f '{{join .RootFS.Layers ","}}' ${tag})" = ${quote(layers)} ]
 printf 'REMOTE_ID=%s\\n' "$(docker image inspect -f '{{.Id}}' ${tag})"
 `);
