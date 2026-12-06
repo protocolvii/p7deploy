@@ -81,6 +81,33 @@ async function dnsRecord(client, domain, host) {
   return { zone, rr, type, existing };
 }
 
+async function autoDomain(client, baseDomain, app) {
+  let zone = '';
+  for await (const { domainName } of pages(client, 'DescribeDomains', {}, body => body.domains?.domain ?? [])) {
+    const name = domainName.toLowerCase();
+    if (baseDomain && name !== baseDomain) continue;
+    if (name.length > zone.length) zone = name;
+  }
+  if (!zone) {
+    fail('账号里没有可用域名，无法自动生成访问域名。请用 --domain 指定，或加 --no-dns。', 2);
+  }
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const label = randomBytes(3).toString('hex');
+    const rr = `${label}.app`;
+    let taken = false;
+    for await (const record of pages(client, 'DescribeDomainRecords',
+      { domainName: zone, RRKeyWord: rr, typeKeyWord: 'A', searchMode: 'COMBINATION' },
+      body => body.domainRecords?.record ?? [])) {
+      if (String(record.RR ?? '').toLowerCase() === rr) {
+        taken = true;
+        break;
+      }
+    }
+    if (!taken) return `${rr}.${zone}`;
+  }
+  fail('连续生成的随机域名都被占用，请用 --domain 指定。', 3);
+}
+
 function composeFile(app, tag) {
   return `services:
   "${app}":
@@ -138,7 +165,23 @@ export async function run({ flags }) {
   const progress = message => { if (!flags.json) process.stderr.write(message + '\n'); };
   try {
     const target = options(flags);
-    const { host, user, image, app, domain } = target;
+    const { host, user, image, app } = target;
+    let domain = target.domain;
+    let credentials;
+    let dns;
+    if (!flags['no-dns']) {
+      credentials = await loadCredentials();
+      if (credentials) {
+        dns = createClients(credentials, 'cn-shanghai').dns;
+        if (!domain) {
+          domain = await autoDomain(dns, textFlag(flags['base-domain']), app);
+          result.generatedDomain = true;
+          progress(`未指定域名，自动生成 ${domain}`);
+        }
+      } else if (domain) {
+        fail('没有可用的阿里云凭据，请运行 p7deploy auth 或使用 --no-dns。', 2);
+      }
+    }
     result.domain = domain;
     progress(`目标 ${host}（${user}）`);
     const remote = async (stage, script, timeout) => {
@@ -188,14 +231,10 @@ printf 'RUNNING=%s\\n' "$(tr '\\n' ' ' <<< "$ids")"
 if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\n'; fi
 `);
     const active = snapshot.get('RUNNING')?.trim() ?? '';
-    let dns;
     let dnsPrincipal;
     let record;
-    if (domain && !flags['no-dns']) {
-      const credentials = await loadCredentials();
-      if (!credentials) fail('没有可用的阿里云凭据，请运行 p7deploy auth 或使用 --no-dns。', 2);
-      dnsPrincipal = credentials.accessKeyId;
-      dns = createClients(credentials, 'cn-shanghai').dns;
+    if (domain && dns) {
+      dnsPrincipal = credentials?.accessKeyId;
       record = await dnsRecord(dns, domain, host);
     }
     if (active) {

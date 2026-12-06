@@ -23,7 +23,11 @@ const IMPLEMENTED = {
   scan: './commands/scan.js',
   host: './commands/host-new.js',
   bootstrap: './commands/bootstrap.js',
-  deploy: './commands/deploy.js'
+  deploy: './commands/deploy.js',
+  status: './commands/lifecycle.js',
+  stop: './commands/lifecycle.js',
+  start: './commands/lifecycle.js',
+  down: './commands/lifecycle.js'
 };
 
 function help() {
@@ -87,7 +91,7 @@ export async function cli(argv) {
 
   if (IMPLEMENTED[head] && (head !== 'host' || (rest.length === 1 && rest[0] === 'new'))) {
     const module = await import(IMPLEMENTED[head]);
-    await module.run({ flags, positional: rest, provider });
+    await module.run({ flags, positional: rest, head, provider });
     return;
   }
 
