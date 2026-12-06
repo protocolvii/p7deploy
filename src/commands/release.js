@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { candidateCheck, candidateHint } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
 import { readHosts, updateHosts } from '../hosts.js';
 import { local } from '../image.js';
@@ -92,14 +93,18 @@ atomic_copy() {
   cp -p -- "$1" "$tmp"
   mv -fT -- "$tmp" "$2"
 }
+` + candidateCheck + String.raw`
 snapshot() {
   step=30
   [ ! -L "$dir" ] && [ ! -L "$releases" ] || exit 30
-  [ ! -e "$releases/candidate" ] || exit 32
+  check_candidate "$releases/candidate" || exit 32
   current=
   if [ -e "$releases/current" ]; then
     current=$(cat "$releases/current")
-    [[ "$current" =~ ^[0-9]{8}t[0-9]{9}z-[0-9a-f]{8}$ ]] && [ -d "$releases/$current" ] || exit 30
+    [[ "$current" =~ ^[0-9]{8}t[0-9]{9}z-[0-9a-f]{8}$ ]] && [ -d "$releases/$current" ] && [ ! -L "$releases/$current" ] || exit 30
+    if [ ! -f "$releases/$current/committed" ]; then
+      date -u +%FT%TZ > "$releases/$current/committed"
+    fi
   fi
   previous=
   versions=()
@@ -108,7 +113,7 @@ snapshot() {
     version=$(basename "$path")
     if [ -d "$path" ] && [ ! -L "$path" ] && [[ "$version" =~ ^[0-9]{8}t[0-9]{9}z-[0-9a-f]{8}$ ]]; then
       versions+=("$version")
-      if [[ -n "$current" && "$version" < "$current" ]]; then previous=$version; fi
+      if [[ -n "$current" && "$version" < "$current" && -f "$path/committed" ]]; then previous=$version; fi
     fi
   done
 }
@@ -285,13 +290,12 @@ printf 'DONE=yes\n'
 
 const pruneHostScript = String.raw`
 step=46
-if [ -z "$current" ] && [ "${'$'}{#versions[@]}" -gt 0 ]; then exit 46; fi
 retained=$current
 deleting=
 protected=
 for ((i=${'$'}{#versions[@]}-1; i>=0; i--)); do
   version=${'$'}{versions[i]}
-  if [[ "$version" < "$current" ]] && [ "$keep" -gt 0 ]; then
+  if [[ "$version" < "$current" ]] && [ -f "$releases/$version/committed" ] && [ "$keep" -gt 0 ]; then
     retained=$(printf '%s\n%s' "$retained" "$version")
     keep=$((keep-1))
   fi
@@ -308,12 +312,17 @@ done
 images=$(docker image ls --all --no-trunc --format '{{.ID}}' | sort -u)
 for version in "${'$'}{versions[@]}"; do
   if grep -Fxq "$version" <<< "$retained"; then continue; fi
-  image=$(cat "$releases/$version/image_id")
-  [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  image=
+  if [ -f "$releases/$version/image_id" ]; then
+    image=$(cat "$releases/$version/image_id")
+    [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
+  else
+    [ ! -f "$releases/$version/committed" ]
+  fi
   field=$(tr 'a-z-' 'A-Z_' <<< "$version")
   printf 'RELEASE_%s=%s %s\n' "$field" "$version" "$image"
   [ "$apply" = yes ] || continue
-  if grep -Fxq "$image" <<< "$images"; then
+  if [ -n "$image" ] && grep -Fxq "$image" <<< "$images"; then
     tag="$app:rel-$version"
     tags=$(docker image inspect -f '{{range .RepoTags}}{{println .}}{{end}}' "$image")
     removal=
@@ -349,8 +358,8 @@ const steps = {
 
 async function dnsClient(dns, warnings) {
   if (!dns?.recordId) return null;
-  if (dns.createdAt === null) {
-    warnings.push('该 DNS 记录由部署复用，已保留。');
+  if (dns.created !== true) {
+    warnings.push('这条解析不是本工具创建的，保留。');
     return null;
   }
   if (typeof dns.domain !== 'string' || typeof dns.rr !== 'string' || typeof dns.value !== 'string') {
@@ -401,8 +410,9 @@ async function remoteCommand(command, target, flags, keep, result) {
       return await runScript(target, 'app=' + quote(target.app) + '\n' + common + script, 180_000);
     } catch (error) {
       const code = error.remoteCode;
+      if (code === 32) fail(candidateHint(target), 2);
       fail(steps[code] ? '步骤失败：' + steps[code] + '。' : 'SSH 中断或远端响应失败，请核对执行进度。',
-        [32, 33].includes(code) ? 2 : code === 37 || code === 43 ? 4 : 3);
+        code === 33 ? 2 : code === 37 || code === 43 ? 4 : 3);
     }
   };
   const execute = async script => {
@@ -411,14 +421,14 @@ async function remoteCommand(command, target, flags, keep, result) {
     return fields;
   };
   if (command === 'prune') {
-    const fields = await execute((flags.apply ? 'lock\n' : '') + 'snapshot\n' +
+    const fields = await execute('lock\nsnapshot\n' +
       'keep=' + keep + '\napply=' + (flags.apply ? 'yes' : 'no') + '\n' + pruneHostScript);
     result.releases = [];
     result.removed = [];
     for (const [key, value] of fields) {
       if (key.startsWith('RELEASE_')) {
         const [release, imageId] = value.split(' ');
-        result.releases.push({ release, imageId });
+        result.releases.push({ release, imageId: imageId || null });
       }
       if (key.startsWith('REMOVED_')) result.removed.push(value);
       if (key.startsWith('SKIP_')) result.warnings.push(value + ' 的镜像删除失败，发布目录已保留。');
@@ -426,7 +436,7 @@ async function remoteCommand(command, target, flags, keep, result) {
     return;
   }
 
-  const fields = await remote(report);
+  const fields = await remote('lock\n' + report);
   const snapshot = fields.get('SNAPSHOT');
   if (!snapshot || !fields.has('CURRENT') || !fields.has('PREVIOUS')) fail('远端状态输出不完整。');
   const from = fields.get('CURRENT');
@@ -434,7 +444,7 @@ async function remoteCommand(command, target, flags, keep, result) {
   const containers = (fields.get('CONTAINERS') || '').split(';').filter(Boolean);
   const dns = JSON.parse(fields.get('DNS') || 'null');
   const rollback = command === 'rollback';
-  if (rollback && !to) fail('没有可回退的版本。', 2);
+  if (rollback && !to) fail('没有更早的成功发布。', 2);
   const cloud = rollback ? null : await dnsClient(dns, result.warnings);
   const active = containers.some(row => / (running|restarting|paused) /.test(row));
   if (!rollback || active || flags['approve-plan'] !== undefined) {
@@ -475,7 +485,7 @@ async function remoteCommand(command, target, flags, keep, result) {
 
   await execute(guard + purgeScript);
   result.completed = ['容器', '站点', '应用文件'];
-  const cleaned = await remote(report);
+  const cleaned = await remote('lock\n' + report);
   if (!cleaned.get('SNAPSHOT') || cleaned.get('DNS') !== fields.get('DNS') || cleaned.get('CURRENT') ||
       cleaned.get('CONTAINERS')?.replaceAll(';', '')) fail('远端状态有变化，容器、站点与应用文件步骤已完成，请核对 DNS 和清单。', 2);
   try {

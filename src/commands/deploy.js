@@ -23,6 +23,49 @@ function fail(message, exitCode = 3) {
   throw Object.assign(new Error(message), { exitCode });
 }
 
+const lock = `mkdir -p /srv/.p7deploy
+exec 9>>/srv/.p7deploy/lock
+flock -x 9`;
+
+export function candidateHint({ host, app }) {
+  return `有一次未完成的发布。确认发布已停止后，运行 p7deploy deploy --host ${host} --app ${app} --forget-candidate（如有需要，沿用 --user 和 --key）。`;
+}
+
+// 调用方持有主机锁。旧版标记没有 startedAt，使用文件修改时间。
+export const candidateCheck = String.raw`
+check_candidate() {
+  [ ! -L "$1" ] || return 1
+  [ -e "$1" ] || return 0
+  [ -f "$1" ] || return 1
+  if python3 - "$1" <<'PYTHON'
+import datetime
+import json
+import os
+import re
+import sys
+import time
+
+path = sys.argv[1]
+with open(path) as source:
+    raw = source.read().strip()
+if re.fullmatch(r"[0-9]{8}t[0-9]{9}z-[0-9a-f]{8}", raw):
+    started = os.stat(path).st_mtime
+else:
+    try:
+        stamp = datetime.datetime.fromisoformat(json.loads(raw)["startedAt"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            sys.exit(1)
+        started = stamp.timestamp()
+    except (ValueError, TypeError, KeyError, AttributeError):
+        sys.exit(1)
+sys.exit(0 if time.time() - started > 1800 else 1)
+PYTHON
+  then rm -f -- "$1"
+  else return 1
+  fi
+}
+`;
+
 function options(flags) {
   const host = textFlag(flags.host);
   const image = textFlag(flags.image);
@@ -30,8 +73,8 @@ function options(flags) {
   const domain = textFlag(flags.domain)?.toLowerCase().replace(/\.$/, '') ?? null;
   const { user = 'root', key = '~/.ssh/p7deploy_ed25519' } = flags;
   if (!host || !isIP(host) || host.includes('%')) fail('--host 必须提供目标机 IP。', 2);
-  if (!image || !image.split('/').at(-1).includes(':') ||
-      !/^[a-zA-Z0-9][a-zA-Z0-9._/:\[\]-]*:[\w][\w.-]{0,127}$/.test(image)) {
+  if (flags['forget-candidate'] !== true && (!image || !image.split('/').at(-1).includes(':') ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._/:\[\]-]*:[\w][\w.-]{0,127}$/.test(image))) {
     fail('--image 必须提供带 tag 的本地镜像。', 2);
   }
   if (!/^[a-z0-9-]{2,40}$/.test(app ?? '')) fail('--app 必须为 2–40 个小写字母、数字或连字符。', 2);
@@ -167,9 +210,21 @@ export async function run({ flags }) {
     ready: false, warnings: [], error: null
   };
   const progress = message => { if (!flags.json) process.stderr.write(message + '\n'); };
+  let cleanupCandidate;
   try {
     const target = options(flags);
     const { host, user, image, app } = target;
+    const dir = `/srv/${app}`;
+    const candidate = `${dir}/releases/candidate`;
+    if (flags['forget-candidate'] === true) {
+      await runScript(target, `${lock}
+rm -f -- "${candidate}"`);
+      const message = '已清除废弃的候选标记';
+      process.stdout.write((flags.json ? JSON.stringify({ host, app, message }) : message) + '\n');
+      return;
+    }
+    const checkCandidate = `${candidateCheck}
+check_candidate "${candidate}" || exit 24`;
     let domain = target.domain;
     let credentials;
     let dns;
@@ -205,6 +260,7 @@ export async function run({ flags }) {
         if (error.remoteCode === 20) fail('已有站点文件属于其他域名或格式无法确认。', 2);
         if (error.remoteCode === 21) fail('Caddy 校验失败，已撤回本次站点配置。');
         if (error.remoteCode === 22) fail('Caddy 重载失败，已撤回本次站点配置。');
+        if (error.remoteCode === 24) fail(candidateHint(target), 2);
         if (error.remoteCode === 23) fail('目标容器或候选发布已变化，请重新部署。');
         fail(`${stage}${error.timedOut ? '超时' : '失败'}。`);
       }
@@ -226,7 +282,6 @@ export async function run({ flags }) {
 
     const ts = new Date().toISOString().replace(/[-:.]/g, '').toLowerCase() + '-' + randomBytes(4).toString('hex');
     const tag = `${app}:rel-${ts}`;
-    const dir = `/srv/${app}`;
     const release = `${dir}/releases/${ts}`;
     const compose = composeFile(app, tag);
     const site = domain ? siteFile(app, domain) : null;
@@ -245,6 +300,8 @@ if [ -e "${sitePath}" ]; then
   fi
 fi` : '';
     const snapshot = await remote('部署预检', `
+${lock}
+${checkCandidate}
 ${siteGuard}
 ids=$(${running})
 printf 'RUNNING=%s\\n' "$(tr '\\n' ' ' <<< "$ids")"
@@ -302,17 +359,18 @@ printf 'REMOTE_ID=%s\\n' "$(docker image inspect -f '{{.Id}}' ${tag})"
     result.deployedImageId = remoteImageId;
     progress(`镜像 ${image} 已与本地一致（${imageId}）`);
 
-    const lock = `mkdir -p /srv/.p7deploy
-exec 9>/srv/.p7deploy/lock
-flock -x 9`;
-    const candidate = `${dir}/releases/candidate`;
+    const marker = JSON.stringify({ ts, startedAt: new Date().toISOString(), pid: process.pid });
+    const ownsCandidate = `[ "$(cat "${candidate}" 2>/dev/null)" = ${quote(marker)} ]`;
     const guard = `${lock}
-[ "$(cat "${candidate}")" = "${ts}" ] || exit 23`;
+${ownsCandidate} || exit 23`;
+    cleanupCandidate = () => runScript(target, `${lock}
+if ${ownsCandidate}; then rm -f -- "${candidate}"; fi`);
     const composer = `cd "${dir}"
 if docker compose version >/dev/null 2>&1; then compose=(docker compose)
 else compose=(docker-compose); fi`;
     const started = await remote('准备发布并启动容器', `
 ${lock}
+${checkCandidate}
 ${siteGuard}
 ids=$(${running})
 [ "$(xargs <<< "$ids")" = ${quote(active)} ] || exit 23
@@ -324,7 +382,7 @@ ${site ? write(release + '/site.caddy', site) : ''}
 ${write(release + '/current', ts)}
 if [ -f "${dir}/docker-compose.yml" ]; then cp "${dir}/docker-compose.yml" "${release}/previous-compose.yml"; fi
 if [ -f "${sitePath}" ]; then cp "${sitePath}" "${release}/previous-site.caddy"; fi
-${write(release + '/candidate', ts)}
+${write(release + '/candidate', marker)}
 mv "${release}/candidate" "${candidate}"
 cp "${release}/docker-compose.yml" "${release}/active-compose.yml"
 mv "${release}/active-compose.yml" "${dir}/docker-compose.yml"
@@ -344,15 +402,25 @@ printf 'ID=%s\\n' "$id"
       // 换了域名：先撤销上一条由本工具创建的解析，避免留孤儿记录。
       const previous = await readDnsMeta(target, app);
       if (previous?.domain && previous.domain !== domain) {
-        const revoked = await revokeDns(target, app, dns);
-        if (revoked.removed) progress(`已撤销旧域名解析 ${previous.domain}`);
-        else if (revoked.reason) result.warnings.push(`旧域名解析未撤销：${revoked.reason}`);
+        if (previous.created !== true) {
+          await remote('清理旧域名登记', `${guard}
+rm -f -- "${dir}/dns.json"`);
+          result.warnings.push('旧域名是用户自建解析，未改动');
+        } else {
+          const revoked = await revokeDns(target, app, dns);
+          if (revoked.removed) progress(`已撤销旧域名解析 ${previous.domain}`);
+          else if (revoked.reason) result.warnings.push(`旧域名解析未撤销：${revoked.reason}`);
+        }
       }
       // 容器启动期间 DNS 可能变化，写入前重新检查。
       const { zone, rr, type, existing } = await dnsRecord(dns, domain, host);
       if (zone !== record.zone) fail('域名所属主域已变化，请重新部署。');
       let recordId = existing;
-      let createdAt = null;
+      // 重跑时，只有同一条已登记的自建记录可以沿用归属。
+      const owned = previous?.created === true && previous.domain === domain &&
+        existing && String(previous.recordId) === String(existing) && sameIP(previous.value, host);
+      let createdAt = owned ? previous.createdAt : null;
+      const created = !existing || Boolean(owned);
       if (!recordId) {
         createdAt = new Date().toISOString();
         const intent = JSON.stringify({ domain, zone, rr, type, value: host, createdAt });
@@ -363,7 +431,7 @@ ${write(release + '/pending-dns.json', intent)}`);
       if (!recordId) fail('未能取得 DNS RecordId。');
       result.dns = { mode: existing ? 'reused' : 'created', recordId };
       await remote('保存 DNS 记录', `${guard}
-${write(release + '/dns.json', JSON.stringify({ zone, domain, rr, recordId, value: host, createdAt }))}
+${write(release + '/dns.json', JSON.stringify({ zone, domain, rr, recordId, value: host, createdAt, created }))}
 mv "${release}/dns.json" "${dir}/dns.json"
 rm -f "${release}/pending-dns.json"`);
     }
@@ -447,6 +515,7 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     await remote('提交发布', `
 ${guard}
 [ "$(docker inspect -f '{{.State.Running}} {{.Image}}' "${id}")" = "true ${remoteImageId}" ]
+${write(release + '/committed', new Date().toISOString())}
 mv "${release}/current" "${dir}/releases/current"
 rm -f "${candidate}"
 `);
@@ -468,6 +537,13 @@ rm -f "${candidate}"
         : `验收通过：目标机内可以访问 http://${checks.get('IP')}:8080\n`);
     }
   } catch (error) {
+    if (cleanupCandidate) {
+      await cleanupCandidate().catch(() => {
+        const warning = '候选标记清理失败。' + candidateHint(result);
+        result.warnings.push(warning);
+        progress(warning);
+      });
+    }
     process.exitCode = error.exitCode || 3;
     result.error = { message: error.message };
     progress(error.message);

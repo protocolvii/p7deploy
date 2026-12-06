@@ -19,10 +19,12 @@ if [ -f /srv/${app}/dns.json ]; then printf 'DNS=%s\\n' "$(cat /srv/${app}/dns.j
 export async function revokeDns(target, app, dnsClient) {
   const meta = await readDnsMeta(target, app);
   if (!meta?.recordId) return { removed: false, reason: '没有已登记的解析记录' };
+  // 保留登记，以便后续部署仍能识别这条用户解析。
+  if (meta.created !== true) return { removed: false, reason: '这条解析不是本工具创建的，保留' };
   const rr = meta.rr;
   // 旧版 dns.json 可能没有 zone 字段，从 domain 和 rr 推导。
   const zone = meta.zone
-    || (meta.domain && rr ? meta.domain.slice(rr.length + 1) : null);
+    || (meta.domain && rr ? (rr === '@' ? meta.domain : meta.domain.slice(rr.length + 1)) : null);
   if (!zone || !rr) return { removed: false, reason: '解析信息不完整' };
 
   let row;
