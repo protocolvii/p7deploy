@@ -306,8 +306,12 @@ export async function run({ flags, head: command }) {
             result.warnings.push('没有阿里云凭据，未撤销解析记录。');
           } else {
             const revoked = await revokeDns(target, target.app, createClients(credentials, 'cn-shanghai').dns);
-            if (revoked.removed) result.message += `；已撤销解析 ${revoked.domain || ''}`.trimEnd();
-            else if (revoked.reason) result.warnings.push(`解析未撤销：${revoked.reason}`);
+            if (revoked.removed) {
+              result.message += `；已撤销解析 ${revoked.domain || ''}`.trimEnd();
+              message = result.message;
+            } else if (revoked.reason) {
+              result.warnings.push(`解析未撤销：${revoked.reason}`);
+            }
           }
         } catch (error) {
           result.warnings.push(`解析未撤销：${error.code || error.message}`);
