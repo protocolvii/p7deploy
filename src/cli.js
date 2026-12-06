@@ -20,7 +20,8 @@ const COMMANDS = [
 
 const IMPLEMENTED = {
   auth: './commands/auth.js',
-  scan: './commands/scan.js'
+  scan: './commands/scan.js',
+  host: './commands/host-new.js'
 };
 
 function help() {
@@ -82,7 +83,7 @@ export async function cli(argv) {
     return;
   }
 
-  if (IMPLEMENTED[head]) {
+  if (IMPLEMENTED[head] && (head !== 'host' || (rest.length === 1 && rest[0] === 'new'))) {
     const module = await import(IMPLEMENTED[head]);
     await module.run({ flags, positional: rest, provider });
     return;

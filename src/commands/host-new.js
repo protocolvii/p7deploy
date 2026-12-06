@@ -1,0 +1,478 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { access, mkdir, readFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
+import { dirname, join } from 'node:path';
+import os from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import openapi from '@alicloud/openapi-client';
+import { loadCredentials, requireCredentials } from '../credentials.js';
+import { buildRequest, createClients, describeError, ecsPkg, vpcPkg } from '../providers/aliyun/client.js';
+
+const sshKeygen = promisify(execFile);
+const KEY_FILE = join(os.homedir(), '.ssh', 'p7deploy_ed25519');
+const KEY_NAME = 'p7-deploy';
+const NETWORK_NAME = 'p7-default';
+const IMAGE_PREFIX = 'ubuntu_24_04_x64';
+const PORTS = [22, 80, 443];
+const DISK = { category: 'cloud_essd', size: 40 };
+const BILLING = { instanceChargeType: 'PostPaid', internetChargeType: 'PayByTraffic' };
+const MEMORY = new Map([['small', 2], ['medium', 4], ['large', 8]]);
+
+function fail(code, message, hint, exitCode = 2) {
+  throw Object.assign(new Error(message), { code, hint, exitCode });
+}
+
+function options(flags) {
+  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'small', bandwidth = '5' } = flags;
+  if ((flags.plan !== undefined && flags.plan !== true) ||
+      (flags.yes !== undefined && flags.yes !== true) || (flags.plan && flags.yes)) {
+    fail('InvalidOptions', '确认选项不正确。', '请单独使用 --plan 或 --yes，选项后无需填写值。');
+  }
+  if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) ||
+      (zone !== undefined && (typeof zone !== 'string' || !zone.startsWith(region + '-') || !/^[a-z0-9-]+$/.test(zone))) ||
+      typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$/.test(name) ||
+      !MEMORY.has(spec) || typeof bandwidth !== 'string' || !/^\d+$/.test(bandwidth) ||
+      Number(bandwidth) < 1 || Number(bandwidth) > 100) {
+    fail('InvalidOptions', '主机参数不正确。', '检查区域和可用区、实例名称、规格档位及带宽（1–100 Mbps 整数）。');
+  }
+  return { region, zone, name, spec, bandwidth: Number(bandwidth) };
+}
+
+function errorDetail(error) {
+  const detail = describeError(error);
+  return {
+    code: detail.code,
+    message: error.hint ? detail.message : '操作失败。',
+    hint: error.hint || detail.hint || '检查阿里云控制台中的资源状态及当前凭据的权限。'
+  };
+}
+
+async function accountId(credentials) {
+  const client = new openapi.default(new openapi.Config({
+    accessKeyId: credentials.accessKeyId,
+    accessKeySecret: credentials.accessKeySecret,
+    securityToken: credentials.securityToken,
+    endpoint: 'sts.aliyuncs.com', connectTimeout: 10000, readTimeout: 20000
+  }));
+  const response = await client.doRPCRequest(
+    'GetCallerIdentity', '2015-04-01', 'HTTPS', 'POST', 'AK', 'json',
+    new openapi.OpenApiRequest({}), {}
+  );
+  if (!response.body?.AccountId) {
+    fail('AccountUnknown', '无法确认阿里云账号。', '检查当前凭据能否调用 STS GetCallerIdentity。');
+  }
+  return response.body.AccountId;
+}
+
+function caller(client, pkg, regionId) {
+  return async (api, params = {}, remaining) => {
+    const method = api[0].toLowerCase() + api.slice(1);
+    const request = buildRequest(pkg, api, { regionId, ...params });
+    const response = remaining === undefined
+      ? await client[method](request)
+      : await client[method + 'WithOptions'](request, {
+        connectTimeout: Math.min(5000, remaining / 2), readTimeout: Math.floor(remaining / 2)
+      });
+    return response.body;
+  };
+}
+
+async function findNamed(query, match) {
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    const { items, total } = await query({ pageNumber, pageSize: 50 });
+    const found = items.find(match);
+    if (found || !items.length || pageNumber * 50 >= (total ?? items.length)) return found;
+  }
+}
+
+function networkQueries(ecs, vpc, zone) {
+  const switchName = NETWORK_NAME + '-' + zone;
+  return {
+    vpc: () => findNamed(async page => {
+      const body = await vpc('DescribeVpcs', { ...page, vpcName: NETWORK_NAME });
+      return { items: body.vpcs?.vpc || [], total: body.totalCount };
+    }, item => item.vpcName === NETWORK_NAME),
+    vswitch: vpcId => findNamed(async page => {
+      const body = await vpc('DescribeVSwitches', { ...page, vpcId, vSwitchName: switchName });
+      return { items: body.vSwitches?.vSwitch || [], total: body.totalCount };
+    }, item => item.vSwitchName === switchName && item.vpcId === vpcId && item.zoneId === zone),
+    group: vpcId => findNamed(async page => {
+      const body = await ecs('DescribeSecurityGroups', { ...page, vpcId, securityGroupName: NETWORK_NAME });
+      return { items: body.securityGroups?.securityGroup || [], total: body.totalCount };
+    }, item => item.securityGroupName === NETWORK_NAME && item.vpcId === vpcId)
+  };
+}
+
+async function findKey(ecs) {
+  return findNamed(async page => {
+    const body = await ecs('DescribeKeyPairs', { ...page, keyPairName: KEY_NAME });
+    return { items: body.keyPairs?.keyPair || [], total: body.totalCount };
+  }, item => item.keyPairName === KEY_NAME);
+}
+
+async function findInstance(ecs, name) {
+  return findNamed(async page => {
+    const body = await ecs('DescribeInstances', { ...page, instanceName: name });
+    return { items: body.instances?.instance || [], total: body.totalCount };
+  }, item => item.instanceName === name);
+}
+
+async function inventory(ecs, zoneId) {
+  const body = await ecs('DescribeAvailableResource', {
+    zoneId, destinationResource: 'InstanceType', instanceChargeType: BILLING.instanceChargeType,
+    networkCategory: 'vpc'
+  });
+  return body.availableZones?.availableZone || [];
+}
+
+async function chooseZone(ecs, memory) {
+  const body = await ecs('DescribeZones', { instanceChargeType: BILLING.instanceChargeType });
+  const zones = (body.zones?.zone || []).map(item => item.zoneId);
+  let best;
+  for (const zoneId of zones) {
+    const type = await chooseType(ecs, zoneId, memory);
+    if (!type) continue;
+    const distance = Math.abs(type.cpuCoreCount / 2 - 1) + Math.abs(type.memorySize / memory - 1);
+    if (!best || distance < best.distance) best = { zoneId, type, distance };
+    if (distance === 0) break;
+  }
+  if (!best) fail('NoAvailableZone', '没有可用区能提供所选规格。', '换个 --region，或改用 --spec medium。');
+  return best;
+}
+
+async function chooseImage(ecs) {
+  // 公共镜像的 imageFamily 形如 acs:ubuntu_24_04_x64，先按族精确查，再按名称前缀兜底。
+  for (const imageFamily of ['acs:' + IMAGE_PREFIX, IMAGE_PREFIX]) {
+    const body = await ecs('DescribeImages', {
+      imageFamily, imageOwnerAlias: 'system', architecture: 'x86_64', status: 'Available', pageSize: 50
+    });
+    const image = (body.images?.image || []).find(item => item.status === 'Available');
+    if (image) return image;
+  }
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    const body = await ecs('DescribeImages', {
+      imageOwnerAlias: 'system', oSType: 'linux', architecture: 'x86_64', status: 'Available',
+      pageNumber, pageSize: 100
+    });
+    const images = body.images?.image || [];
+    const image = images.find(item => item.imageName?.startsWith(IMAGE_PREFIX) && item.status === 'Available');
+    if (image) return image;
+    if (images.length < 100) break;
+  }
+  fail('ImageUnavailable', '未找到可用的 Ubuntu 24.04 x86_64 公共镜像。', '请换区域后重试。');
+}
+
+async function chooseType(ecs, zone, memory) {
+  const zones = await inventory(ecs, zone);
+  const resources = zones.find(item => item.zoneId === zone)?.availableResources?.availableResource || [];
+  const ids = [...new Set(resources.filter(resource => resource.type === 'InstanceType')
+    .flatMap(resource => resource.supportedResources?.supportedResource || [])
+    .filter(item => item.status === 'Available' && item.value)
+    .map(item => item.value))];
+  const candidates = [];
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    let nextToken;
+    do {
+      const body = await ecs('DescribeInstanceTypes', { instanceTypes: ids.slice(offset, offset + 50), nextToken });
+      for (const item of body.instanceTypes?.instanceType || []) {
+        if (/^(ecs\.t|t[56])/i.test(item.instanceTypeFamily || item.instanceTypeId) ||
+            !/^(x86|x86_64|amd64)$/i.test(item.cpuArchitecture) ||
+            !Number.isFinite(item.cpuCoreCount) || !Number.isFinite(item.memorySize)) continue;
+        candidates.push(item);
+      }
+      nextToken = body.nextToken;
+    } while (nextToken);
+  }
+  const distance = item => Math.abs(item.cpuCoreCount / 2 - 1) + Math.abs(item.memorySize / memory - 1);
+  // 同规格下优先便宜系列：经济型 e > 通用算力 u1 > 其他。
+  const rank = item => {
+    const family = String(item.instanceTypeFamily || '');
+    if (/^ecs\.e$/i.test(family)) return 0;
+    if (/^ecs\.u1$/i.test(family)) return 1;
+    return 2;
+  };
+  candidates.sort((a, b) => distance(a) - distance(b) || rank(a) - rank(b) ||
+    a.instanceTypeId.localeCompare(b.instanceTypeId));
+  return candidates[0] || null;
+}
+
+async function quote(ecs, params) {
+  try {
+    const body = await ecs('DescribePrice', { ...params, priceUnit: 'Hour', amount: 1 });
+    const price = body.priceInfo?.price;
+    if (price?.tradePrice != null && price.currency) {
+      return { amount: price.tradePrice, currency: price.currency, unit: 'hour' };
+    }
+    fail('PriceUnavailable', '价格未知。', '请在阿里云控制台核对费用。');
+  } catch (error) {
+    return { estimate: '价格未知', error: errorDetail(error) };
+  }
+}
+
+async function keyExists() {
+  try {
+    await access(KEY_FILE);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function checkKey(remote, localExists) {
+  if (!remote) return;
+  if (!localExists) {
+    fail('LocalKeyMissing', '云端已有 p7-deploy，但本地缺少对应私钥。', '请恢复对应的本地密钥文件。');
+  }
+  const { stdout } = await sshKeygen('ssh-keygen', ['-E', 'md5', '-lf', KEY_FILE + '.pub']);
+  const normalize = value => value.replace(/^MD5:/i, '').replaceAll(':', '').toLowerCase();
+  const local = normalize(stdout.trim().split(/\s+/)[1] || '');
+  if (!local || local !== normalize(remote.keyPairFingerPrint || '')) {
+    fail('KeyMismatch', '本机公钥与云端 p7-deploy 的指纹不一致。', '请恢复与云端密钥对匹配的本机密钥。');
+  }
+}
+
+async function ensureKey(ecs, remote, localExists) {
+  await checkKey(remote, localExists);
+  if (remote) return;
+  if (!localExists) {
+    await mkdir(dirname(KEY_FILE), { recursive: true, mode: 0o700 });
+    await sshKeygen('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', KEY_FILE], { timeout: 10000 });
+  }
+  const publicKeyBody = (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
+  try {
+    await ecs('ImportKeyPair', { keyPairName: KEY_NAME, publicKeyBody });
+  } catch (error) {
+    if (/public.?key|key.?pair|ed25519/i.test(error.code || '')) {
+      const detail = describeError(error);
+      fail(detail.code, '阿里云未能导入 p7-deploy。', detail.hint ||
+        '请核对当前区域是否接受 Ed25519，以及是否已有同名密钥对。');
+    }
+    throw error;
+  }
+}
+
+async function poll(seconds, check, code, hint) {
+  const deadline = Date.now() + seconds * 1000;
+  while (deadline - Date.now() >= 2) {
+    const started = Date.now();
+    const result = await check(deadline - started);
+    if (result && Date.now() <= deadline) return result;
+    await delay(Math.max(0, Math.min(started + 5000, deadline) - Date.now()));
+  }
+  fail(code, '等待资源就绪超时。', hint, 3);
+}
+
+async function availableNetwork(vpc, kind, id) {
+  return poll(60, async remaining => {
+    if (kind === 'VPC') {
+      const body = await vpc('DescribeVpcs', { vpcId: id }, remaining);
+      return body.vpcs?.vpc?.some(item => item.vpcId === id && item.status === 'Available');
+    }
+    const body = await vpc('DescribeVSwitches', { vSwitchId: id }, remaining);
+    return body.vSwitches?.vSwitch?.some(item => item.vSwitchId === id && item.status === 'Available');
+  }, 'NetworkTimeout', `请在控制台检查 ${kind} ${id} 的状态，再重试。`);
+}
+
+async function missingPorts(ecs, group) {
+  if (!group) return PORTS;
+  const body = await ecs('DescribeSecurityGroupAttribute', { securityGroupId: group.securityGroupId });
+  return PORTS.filter(port => !body.permissions?.permission?.some(rule =>
+    rule.direction?.toLowerCase() !== 'egress' && rule.sourceCidrIp === '0.0.0.0/0' && rule.ipProtocol?.toLowerCase() === 'tcp' &&
+    rule.portRange === `${port}/${port}` && rule.policy?.toLowerCase() !== 'drop'));
+}
+
+async function ensureNetwork(ecs, vpc, zone, found, ports) {
+  const vpcId = found.vpc?.vpcId || (await vpc('CreateVpc', {
+    vpcName: NETWORK_NAME, cidrBlock: '192.168.0.0/16'
+  })).vpcId;
+  if (found.vpc?.status !== 'Available') await availableNetwork(vpc, 'VPC', vpcId);
+
+  const vSwitchId = found.vswitch?.vSwitchId || (await vpc('CreateVSwitch', {
+    vpcId, zoneId: zone, vSwitchName: NETWORK_NAME + '-' + zone, cidrBlock: '192.168.0.0/24'
+  })).vSwitchId;
+  if (found.vswitch?.status !== 'Available') await availableNetwork(vpc, '交换机', vSwitchId);
+
+  const securityGroupId = found.group?.securityGroupId || (await ecs('CreateSecurityGroup', {
+    vpcId, securityGroupName: NETWORK_NAME
+  })).securityGroupId;
+  for (const port of ports) {
+    // 新建的安全组可能尚未就绪，短暂重试几次。
+    let lastError;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await ecs('AuthorizeSecurityGroup', {
+          securityGroupId, ipProtocol: 'tcp', portRange: `${port}/${port}`, sourceCidrIp: '0.0.0.0/0'
+        });
+        lastError = undefined;
+        break;
+      } catch (error) {
+        lastError = error;
+        if (!/InvalidSecurityGroup|not.?found|does not exist/i.test(`${error.code} ${error.message}`)) throw error;
+        await delay(2000);
+      }
+    }
+    if (lastError) throw lastError;
+  }
+  return { vSwitchId, securityGroupId };
+}
+
+async function launch(ecs, params) {
+  const existing = await findInstance(ecs, params.instanceName);
+  if (existing) return { id: existing.instanceId, reused: true };
+  const request = { ...params, clientToken: randomUUID() };
+  let body;
+  try {
+    body = await ecs('RunInstances', request);
+  } catch (error) {
+    if (!/timeout|timed out|ETIMEDOUT/i.test(`${error.code} ${error.name} ${error.message}`)) throw error;
+    const recovered = await findInstance(ecs, params.instanceName);
+    if (recovered) return { id: recovered.instanceId, reused: true };
+    // 同一次创建请求重试时沿用令牌，避免首次请求迟到而重复创建。
+    body = await ecs('RunInstances', request);
+  }
+  const id = body.instanceIdSets?.instanceIdSet?.[0];
+  if (!id) fail('InstanceIdMissing', '创建响应未返回实例 ID。', '请先在控制台按实例名称核对创建结果。', 3);
+  return { id, reused: false };
+}
+
+function probe(ip, timeout) {
+  return new Promise(resolve => {
+    const socket = createConnection({ host: ip, port: 22 });
+    const finish = result => {
+      socket.destroy();
+      resolve(result);
+    };
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.setTimeout(Math.min(timeout, 5000), () => finish(false));
+  });
+}
+
+async function ready(ecs, id) {
+  const instance = await poll(120, async remaining => {
+    const body = await ecs('DescribeInstances', { instanceIds: JSON.stringify([id]) }, remaining);
+    const item = body.instances?.instance?.find(entry => entry.instanceId === id);
+    if (item?.status === 'Running' && item.publicIpAddress?.ipAddress?.[0]) return item;
+  }, 'InstanceTimeout', `请在控制台检查实例 ${id} 的运行状态和公网 IP，再重试。`);
+  const ip = instance.publicIpAddress.ipAddress[0];
+  await poll(60, remaining => probe(ip, remaining), 'SshTimeout',
+    `请核对实例 ${id} 的安全组和 SSH 服务（公网 IP ${ip}）。`);
+  return ip;
+}
+
+function printPlan(plan, json, execute) {
+  const stream = execute ? process.stderr : process.stdout;
+  if (json) {
+    stream.write(JSON.stringify(plan, null, execute ? 0 : 2) + '\n');
+    return;
+  }
+  const lines = [
+    `阿里云账号 ${plan.accountId} / ${plan.region} / ${plan.zone}`,
+    ...plan.resources.map(item => `${item.id ? '复用' : '新建'} ${item.description}${item.id ? '（' + item.id + '）' : ''}`),
+    `规格 ${plan.instanceType}${plan.cpu && plan.memoryGiB ? '（' + plan.cpu + ' vCPU / ' + plan.memoryGiB + ' GiB）' : ''}，镜像 ${plan.image}`,
+    `公网带宽 ${plan.bandwidth} Mbps`,
+    plan.impact,
+    plan.price.amount != null
+      ? `预估费用 ${plan.price.amount} ${plan.price.currency}/小时`
+      : plan.price.estimate,
+    ...(plan.price.error ? [`${plan.price.error.code} — ${plan.price.error.hint}`] : []),
+    ...(execute ? [] : ['确认后加 --yes 执行'])
+  ];
+  stream.write(lines.join('\n') + '\n');
+}
+
+export async function run({ flags }) {
+  try {
+    const settings = options(flags);
+    const credentials = requireCredentials(await loadCredentials());
+    const clients = createClients(credentials, settings.region);
+    const ecs = caller(clients.ecs, ecsPkg, settings.region);
+    const vpc = caller(clients.vpc, vpcPkg, settings.region);
+    const [account, existing] = await Promise.all([accountId(credentials), findInstance(ecs, settings.name)]);
+    const found = {};
+    let localExists, ports, image, type;
+    let zone = existing?.zoneId || settings.zone;
+    if (!zone) {
+      const picked = await chooseZone(ecs, MEMORY.get(settings.spec));
+      zone = picked.zoneId;
+      type = picked.type;
+    }
+    const queries = networkQueries(ecs, vpc, zone);
+    if (!existing) {
+      [found.vpc, found.key, localExists] = await Promise.all([queries.vpc(), findKey(ecs), keyExists()]);
+      await checkKey(found.key, localExists);
+      if (found.vpc) {
+        [found.vswitch, found.group] = await Promise.all([
+          queries.vswitch(found.vpc.vpcId), queries.group(found.vpc.vpcId)
+        ]);
+      }
+      ports = await missingPorts(ecs, found.group);
+      image = await chooseImage(ecs);
+      if (!type) type = await chooseType(ecs, zone, MEMORY.get(settings.spec));
+      if (!type) fail('NoAvailableType', '所选可用区没有合适规格。', '换 --zone，或改用 --spec medium。');
+    }
+
+    const instanceType = existing?.instanceType || type?.instanceTypeId;
+    const imageId = existing?.imageId || image?.imageId;
+    const bandwidth = existing ? existing.internetMaxBandwidthOut ?? '未知' : settings.bandwidth;
+    const priceParams = {
+      zoneId: zone, instanceType, imageId, internetChargeType: BILLING.internetChargeType,
+      internetMaxBandwidthOut: settings.bandwidth, systemDisk: DISK
+    };
+    const plan = {
+      mode: 'plan', nextStep: flags.yes ? undefined : '确认后加 --yes 执行', accountId: account, region: settings.region, zone, instanceType,
+      cpu: type?.cpuCoreCount ?? existing?.cpu, memoryGiB: type?.memorySize ?? (existing?.memory ? existing.memory / 1024 : undefined),
+      image: image ? `${image.imageName}（${imageId}）` : imageId,
+      bandwidth, resources: [], impact: existing ? '复用实例，新增费用为零。' : '新实例和系统盘按量计费，公网出流量另按实际用量收费。',
+      price: existing ? { amount: 0, currency: 'CNY', unit: 'hour' } : await quote(ecs, priceParams)
+    };
+    if (!existing) {
+      plan.resources.push(
+        { description: 'VPC p7-default ' + (found.vpc?.cidrBlock || '192.168.0.0/16'), id: found.vpc?.vpcId },
+        { description: `交换机 p7-default-${zone} ${found.vswitch?.cidrBlock || '192.168.0.0/24'}`, id: found.vswitch?.vSwitchId },
+        { description: `安全组 p7-default${ports.length ? '，新增公网 TCP 放行 ' + ports.join('/') : ''}`, id: found.group?.securityGroupId },
+        { description: `密钥对 p7-deploy${localExists ? '' : '，生成本地 SSH 密钥'}`, id: found.key?.keyPairName }
+      );
+    }
+    plan.resources.push({ description: '实例 ' + settings.name, id: existing?.instanceId });
+    printPlan(plan, flags.json, flags.yes);
+    if (!flags.yes) return;
+
+    let result = existing && { id: existing.instanceId, reused: true };
+    if (!result) {
+      const network = await ensureNetwork(ecs, vpc, zone, found, ports);
+      await ensureKey(ecs, found.key, localExists);
+      result = await launch(ecs, {
+        ...priceParams, ...network, ...BILLING, instanceName: settings.name, keyPairName: KEY_NAME,
+        amount: 1, deletionProtection: true
+      });
+    }
+    const ip = await ready(ecs, result.id);
+    process.stdout.write(flags.json
+      ? JSON.stringify({ ...result, region: settings.region, ip }) + '\n'
+      : `${result.reused ? '复用' : '新建'} 实例 ${result.id}，公网 IP ${ip}，TCP 22 已就绪。\n`);
+  } catch (error) {
+    const detail = errorDetail(error);
+    process.stderr.write(flags.json
+      ? JSON.stringify({ error: detail }) + '\n'
+      : `${detail.message}（${detail.code}） — ${detail.hint}\n`);
+    process.exitCode = error.exitCode || 3;
+  }
+}
+
+// 实现说明
+// accountId 用 GetCallerIdentity 绑定计划账号。
+// chooseZone 用 DescribeZones；inventory 用 DescribeAvailableResource 查可用区和规格库存。
+// chooseType 用 DescribeInstanceTypes 查规格的 CPU、内存、架构和规格族。
+// chooseImage 用 DescribeImages 查公共镜像；quote 用 DescribePrice 估价。
+// networkQueries 用 DescribeVpcs、DescribeVSwitches、DescribeSecurityGroups 按名查找。
+// availableNetwork 用 DescribeVpcs 和 DescribeVSwitches 按 ID 查就绪状态。
+// ensureNetwork 用 CreateVpc、CreateVSwitch、CreateSecurityGroup、AuthorizeSecurityGroup。
+// missingPorts 用 DescribeSecurityGroupAttribute 查已有入方向规则。
+// findKey 用 DescribeKeyPairs；ensureKey 用 ImportKeyPair。
+// findInstance 和 ready 用 DescribeInstances 查重和验收；launch 用 RunInstances。
+// 账号、区域库存、镜像与报价、密钥格式和指纹、云资源创建及复用、超时对账、
+// 公网 IP 分配和 TCP 22 连通都需要在具备凭据与相应权限的环境中验证。
