@@ -1,0 +1,400 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { Resolver } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { loadCredentials } from '../credentials.js';
+import { local, transferImage } from '../image.js';
+import { createClients, buildRequest, dnsPkg, describeError } from '../providers/aliyun/client.js';
+import { runScript } from '../ssh.js';
+
+const textFlag = value => typeof value === 'string' ? value : null;
+const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+const write = (path, content) => `printf '%s\\n' ${quote(content)} > "${path}"`;
+const good = code => /^[23]\d\d$/.test(code);
+const normalizedIP = ip => isIP(ip) === 6 ? new URL(`http://[${ip}]/`).hostname : ip;
+const sameIP = (a, b) => normalizedIP(a) === normalizedIP(b);
+
+function fail(message, exitCode = 3) {
+  throw Object.assign(new Error(message), { exitCode });
+}
+
+function options(flags) {
+  const host = textFlag(flags.host);
+  const image = textFlag(flags.image);
+  const app = textFlag(flags.app);
+  const domain = textFlag(flags.domain)?.toLowerCase().replace(/\.$/, '') ?? null;
+  const { user = 'root', key = '~/.ssh/p7deploy_ed25519' } = flags;
+  if (!host || !isIP(host) || host.includes('%')) fail('--host 必须提供目标机 IP。', 2);
+  if (!image || !image.split('/').at(-1).includes(':') ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._/:\[\]-]*:[\w][\w.-]{0,127}$/.test(image)) {
+    fail('--image 必须提供带 tag 的本地镜像。', 2);
+  }
+  if (!/^[a-z0-9-]{2,40}$/.test(app ?? '')) fail('--app 必须为 2–40 个小写字母、数字或连字符。', 2);
+  const label = '[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?';
+  if (flags.domain !== undefined && (!domain || domain.length > 253 ||
+      !new RegExp(`^${label}(?:\\.${label})+$`).test(domain) || isIP(domain))) fail('--domain 无效。', 2);
+  if (typeof user !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(user)) fail('--user 无效。', 2);
+  if (typeof key !== 'string' || !key) fail('--key 缺少路径。', 2);
+  return { host, image, app, domain, user, key: key.startsWith('~/') ? join(homedir(), key.slice(2)) : key };
+}
+
+async function dnsCall(client, name, params) {
+  try {
+    const method = name[0].toLowerCase() + name.slice(1);
+    return (await client[method](buildRequest(dnsPkg, name, params))).body;
+  } catch (error) {
+    const { hint } = describeError(error);
+    fail(`DNS ${name} 失败。${hint ?? ''}`);
+  }
+}
+
+async function* pages(client, name, params, items) {
+  const pageSize = 100;
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    const body = await dnsCall(client, name, { ...params, pageSize, pageNumber });
+    const rows = items(body);
+    yield* rows;
+    if (!rows.length || (body.totalCount == null
+      ? rows.length < pageSize : pageNumber * pageSize >= body.totalCount)) return;
+  }
+}
+
+async function dnsRecord(client, domain, host) {
+  let zone = '';
+  for await (const { domainName } of pages(client, 'DescribeDomains', {}, body => body.domains?.domain ?? [])) {
+    const name = domainName.toLowerCase();
+    if ((domain === name || domain.endsWith('.' + name)) && name.length > zone.length) zone = name;
+  }
+  if (!zone) fail('阿里云账号中找不到域名所属的主域。', 2);
+  const rr = zone === domain ? '@' : domain.slice(0, -zone.length - 1);
+  const type = isIP(host) === 6 ? 'AAAA' : 'A';
+  let existing;
+  for await (const record of pages(client, 'DescribeDomainRecords',
+    { domainName: zone, RRKeyWord: rr, typeKeyWord: type, searchMode: 'COMBINATION' },
+    body => body.domainRecords?.record ?? [])) {
+    if (record.RR?.toLowerCase() !== rr || record.type !== type) continue;
+    if (!sameIP(record.value, host)) fail(`DNS ${rr}.${zone} 已有不同的 ${type} 记录。`, 2);
+    existing ??= record.recordId;
+  }
+  return { zone, rr, type, existing };
+}
+
+function composeFile(app, tag) {
+  return `services:
+  "${app}":
+    image: ${tag}
+    pull_policy: never
+    restart: unless-stopped
+    expose:
+      - "8080"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - p7net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  p7net:
+    external: true`;
+}
+
+function siteFile(app, domain) {
+  return `${domain} {
+  encode zstd gzip
+  reverse_proxy ${app}:8080
+  log {
+    output file /data/logs/${app}.log {
+      roll_size 10MiB
+      roll_keep 5
+    }
+  }
+}`;
+}
+
+async function poll(seconds, check) {
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    const result = await check(deadline - Date.now()).catch(() => null);
+    if (result) return result;
+    if (Date.now() < deadline) await delay(Math.min(5000, deadline - Date.now()));
+  }
+  return null;
+}
+
+export async function run({ flags }) {
+  const result = {
+    host: textFlag(flags.host), app: textFlag(flags.app), image: textFlag(flags.image),
+    imageId: null, domain: textFlag(flags.domain),
+    dns: { mode: 'skipped', recordId: null }, caddy: { written: false, reloaded: false },
+    container: { state: null, id: null }, checks: { root: null, deep: null, https: null },
+    ready: false, warnings: [], error: null
+  };
+  const progress = message => { if (!flags.json) process.stderr.write(message + '\n'); };
+  try {
+    const target = options(flags);
+    const { host, user, image, app, domain } = target;
+    result.domain = domain;
+    progress(`目标 ${host}（${user}）`);
+    const remote = async (stage, script, timeout) => {
+      try {
+        return await runScript(target, script, timeout);
+      } catch (error) {
+        if (error.remoteCode === 20) fail('已有站点文件属于其他域名或格式无法确认。', 2);
+        if (error.remoteCode === 21) fail('Caddy 校验失败，已撤回本次站点配置。');
+        if (error.remoteCode === 22) fail('Caddy 重载失败，已撤回本次站点配置。');
+        if (error.remoteCode === 23) fail('目标容器或候选发布已变化，请重新部署。');
+        fail(`${stage}${error.timedOut ? '超时' : '失败'}。`);
+      }
+    };
+
+    let metadata;
+    try {
+      metadata = JSON.parse(await local('docker', ['image', 'inspect', '--format', '{{json .}}', image]));
+    } catch {
+      fail('无法检查本地镜像，请核对 --image 和 Docker 状态。', 2);
+    }
+    const { Id: imageId, Os: os, Architecture: arch, RootFS: rootFs } = metadata;
+    if (os !== 'linux' || arch !== 'amd64' || !/^sha256:[a-f0-9]{64}$/.test(imageId)) {
+      fail('本地镜像必须是 linux/amd64，且具有完整的 image ID。', 2);
+    }
+    result.imageId = imageId;
+    // 跨机传输会重写 config，顶层 Id 会变，层 digest 不变，用它判断是不是同一份内容。
+    const layers = (rootFs?.Layers || []).join(',');
+
+    const ts = new Date().toISOString().replace(/[-:.]/g, '').toLowerCase() + '-' + randomBytes(4).toString('hex');
+    const tag = `${app}:rel-${ts}`;
+    const dir = `/srv/${app}`;
+    const release = `${dir}/releases/${ts}`;
+    const compose = composeFile(app, tag);
+    const site = domain ? siteFile(app, domain) : null;
+    const sitePath = `/etc/caddy/sites/${app}.caddy`;
+    const project = /^[a-z0-9]/.test(app) ? app : `p7_${app}`;
+    const running = `docker ps --no-trunc --filter label=com.docker.compose.project=${project} --format '{{.ID}}' | sort`;
+    const siteGuard = domain ? `
+if [ -L "${sitePath}" ]; then exit 20; fi
+if [ -e "${sitePath}" ]; then
+  [ -f "${sitePath}" ] && [ "$(cat "${sitePath}")" = ${quote(site)} ] || exit 20
+fi` : '';
+    const snapshot = await remote('部署预检', `
+${siteGuard}
+ids=$(${running})
+printf 'RUNNING=%s\\n' "$(tr '\\n' ' ' <<< "$ids")"
+if docker image inspect ${imageId} >/dev/null 2>&1; then printf 'CACHED=yes\\n'; fi
+`);
+    const active = snapshot.get('RUNNING')?.trim() ?? '';
+    let dns;
+    let dnsPrincipal;
+    let record;
+    if (domain && !flags['no-dns']) {
+      const credentials = await loadCredentials();
+      if (!credentials) fail('没有可用的阿里云凭据，请运行 p7deploy auth 或使用 --no-dns。', 2);
+      dnsPrincipal = credentials.accessKeyId;
+      dns = createClients(credentials, 'cn-shanghai').dns;
+      record = await dnsRecord(dns, domain, host);
+    }
+    if (active) {
+      const plan = {
+        account: user, host, resources: { app, containers: active.split(' '), image, imageId, domain,
+          dns: record ? { zone: record.zone, rr: record.rr, type: record.type, recordId: record.existing ?? null } : null },
+        impact: '强制重建运行中的容器，应用可能短暂中断。',
+        estimatedCost: '不创建付费资源，流量按现有套餐计费。'
+      };
+      const token = createHash('sha256').update(JSON.stringify([plan, dnsPrincipal])).digest('hex');
+      if (flags['approve-plan'] !== token) {
+        result.plan = { ...plan, token };
+        progress(JSON.stringify(result.plan, null, 2));
+        fail(`部署会中断现有服务，请核对计划后用 --approve-plan ${token} 执行。`, 2);
+      }
+    }
+
+    const cached = snapshot.get('CACHED') === 'yes';
+    if (!cached) {
+      progress(`传输镜像 ${image} 到目标机`);
+      await local('docker', ['image', 'tag', imageId, tag]);
+      try {
+        await transferImage(tag, target);
+      } finally {
+        await local('docker', ['image', 'rm', tag]).catch(() => {
+          result.warnings.push('本地临时发布 tag 清理失败。');
+        });
+      }
+    }
+    const verified = await remote('镜像核对', `
+${cached ? `docker image tag ${imageId} ${tag}` : ''}
+[ "$(docker image inspect -f '{{join .RootFS.Layers ","}}' ${tag})" = ${quote(layers)} ]
+printf 'REMOTE_ID=%s\\n' "$(docker image inspect -f '{{.Id}}' ${tag})"
+`);
+    const remoteImageId = verified.get('REMOTE_ID');
+    if (!remoteImageId) fail('镜像核对失败。', undefined, 3);
+    result.deployedImageId = remoteImageId;
+    progress(`镜像 ${image} 已与本地一致（${imageId}）`);
+
+    const lock = `mkdir -p /srv/.p7deploy
+exec 9>/srv/.p7deploy/lock
+flock -x 9`;
+    const candidate = `${dir}/releases/candidate`;
+    const guard = `${lock}
+[ "$(cat "${candidate}")" = "${ts}" ] || exit 23`;
+    const composer = `cd "${dir}"
+if docker compose version >/dev/null 2>&1; then compose=(docker compose)
+else compose=(docker-compose); fi`;
+    const started = await remote('准备发布并启动容器', `
+${lock}
+${siteGuard}
+ids=$(${running})
+[ "$(xargs <<< "$ids")" = ${quote(active)} ] || exit 23
+mkdir -p "${dir}/data" "${dir}/logs" "${dir}/releases"
+mkdir "${release}"
+${write(release + '/docker-compose.yml', compose)}
+${write(release + '/image_id', remoteImageId)}
+${site ? write(release + '/site.caddy', site) : ''}
+${write(release + '/current', ts)}
+if [ -f "${dir}/docker-compose.yml" ]; then cp "${dir}/docker-compose.yml" "${release}/previous-compose.yml"; fi
+if [ -f "${sitePath}" ]; then cp "${sitePath}" "${release}/previous-site.caddy"; fi
+${write(release + '/candidate', ts)}
+mv "${release}/candidate" "${candidate}"
+cp "${release}/docker-compose.yml" "${release}/active-compose.yml"
+mv "${release}/active-compose.yml" "${dir}/docker-compose.yml"
+${composer}
+[ "$(docker image inspect -f '{{.Id}}' ${tag})" = "${remoteImageId}" ]
+"\${compose[@]}" -p ${project} up -d --force-recreate
+id=$("\${compose[@]}" -p ${project} ps -q -- "${app}")
+[ -n "$id" ]
+printf 'ID=%s\\n' "$id"
+`, 180_000);
+    const id = started.get('ID');
+    if (!/^[a-f0-9]{12,64}$/.test(id ?? '')) fail('未能取得应用容器 ID。');
+    result.container = { state: 'started', id };
+    progress(`容器 ${app} 已启动`);
+
+    if (record) {
+      // 容器启动期间 DNS 可能变化，写入前重新检查。
+      const { zone, rr, type, existing } = await dnsRecord(dns, domain, host);
+      if (zone !== record.zone) fail('域名所属主域已变化，请重新部署。');
+      let recordId = existing;
+      let createdAt = null;
+      if (!recordId) {
+        createdAt = new Date().toISOString();
+        const intent = JSON.stringify({ domain, zone, rr, type, value: host, createdAt });
+        await remote('登记 DNS 创建意图', `${guard}
+${write(release + '/pending-dns.json', intent)}`);
+        ({ recordId } = await dnsCall(dns, 'AddDomainRecord', { domainName: zone, RR: rr, type, value: host }));
+      }
+      if (!recordId) fail('未能取得 DNS RecordId。');
+      result.dns = { mode: existing ? 'reused' : 'created', recordId };
+      await remote('保存 DNS 记录', `${guard}
+${write(release + '/dns.json', JSON.stringify({ domain, rr, recordId, value: host, createdAt }))}
+mv "${release}/dns.json" "${dir}/dns.json"
+rm -f "${release}/pending-dns.json"`);
+    }
+
+    if (site) {
+      await remote('配置 Caddy', `
+${guard}
+${siteGuard}
+mkdir -p /etc/caddy/sites
+tmp=$(mktemp /etc/caddy/sites/.p7deploy.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+cp "${release}/site.caddy" "$tmp"
+chmod 644 "$tmp"
+mv "$tmp" "${sitePath}"
+restore() {
+  if [ -f "${release}/previous-site.caddy" ]; then
+    cp "${release}/previous-site.caddy" "$tmp"
+    mv "$tmp" "${sitePath}"
+  else
+    rm -f "${sitePath}"
+  fi
+}
+if ! docker exec p7-caddy caddy validate --config /etc/caddy/Caddyfile; then restore; exit 21; fi
+if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then restore; exit 22; fi
+`);
+      result.caddy = { written: true, reloaded: true };
+      progress(`站点 ${domain} 已写入并 reload`);
+    }
+
+    let dnsReady = true;
+    if (domain) {
+      const resolver = new Resolver({ timeout: 2000, tries: 1 });
+      dnsReady = Boolean(await poll(180, async () => {
+        const addresses = await (isIP(host) === 6 ? resolver.resolve6(domain) : resolver.resolve4(domain));
+        return addresses.some(address => sameIP(address, host));
+      }));
+      if (dnsReady) progress(`解析已生效 ${host}`);
+      else {
+        result.warnings.push('等待 DNS 解析超时。');
+        progress('警告：等待 DNS 解析超时。');
+      }
+      const https = await poll(300, async remaining => {
+        const budget = Math.min(10_000, remaining);
+        const response = await local('curl', ['-q', '--noproxy', '*', '-sI', '-m', String(budget / 1000),
+          '-o', '/dev/null', '-w', '%{http_code} %{remote_ip}', `https://${domain}/`], budget + 100);
+        const [code, ip] = response.split(' ');
+        return good(code) && sameIP(ip, host) ? code : null;
+      });
+      result.checks.https = https;
+      if (https) progress('证书已签发');
+    }
+
+    const checks = await remote('容器验收', `
+${guard}
+docker inspect -f 'RUNNING={{.State.Running}}
+IMAGE={{.Image}}' "${id}"
+probe() {
+  if docker exec "${id}" sh -c 'command -v curl >/dev/null 2>&1'; then
+    docker exec "${id}" curl -q --noproxy '*' -sI -m 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080$1" || true
+  else
+    out=$(docker exec "${id}" wget -q -T 10 -S -O /dev/null "http://127.0.0.1:8080$1" 2>&1 || true)
+    printf '%s' "$out" | awk '/HTTP\\//{print $2; exit}'
+  fi
+}
+printf 'ROOT=%s\\nDEEP=%s\\n' "$(probe /)" "$(probe /login)"
+${domain ? '' : `
+ip=$(docker inspect -f '{{with index .NetworkSettings.Networks "p7net"}}{{.IPAddress}}{{end}}' "${id}")
+access=
+if [ -n "$ip" ]; then
+  access=$(curl -q --noproxy '*' -sI -m 10 -o /dev/null -w '%{http_code}' "http://$ip:8080/" || true)
+fi
+printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
+`);
+    result.container.state = checks.get('RUNNING') === 'true' ? 'running' : 'stopped';
+    result.checks.root = checks.get('ROOT') || null;
+    result.checks.deep = checks.get('DEEP') || null;
+    if (result.container.state !== 'running' || checks.get('IMAGE') !== remoteImageId ||
+        !good(result.checks.root) || !good(result.checks.deep) ||
+        (domain ? !dnsReady || !good(result.checks.https) : !good(checks.get('IP_HTTP')))) fail('部署验收失败。');
+
+    await remote('提交发布', `
+${guard}
+[ "$(docker inspect -f '{{.State.Running}} {{.Image}}' "${id}")" = "true ${remoteImageId}" ]
+mv "${release}/current" "${dir}/releases/current"
+rm -f "${candidate}"
+`);
+    result.ready = true;
+    if (!flags.json) {
+      process.stdout.write(domain ? `验收通过：可以访问 https://${domain}\n`
+        : `验收通过：目标机内可以访问 http://${checks.get('IP')}:8080\n`);
+    }
+  } catch (error) {
+    process.exitCode = error.exitCode || 3;
+    result.error = { message: error.message };
+    progress(error.message);
+  }
+  if (flags.json) process.stdout.write(JSON.stringify(result) + '\n');
+}
+
+// 实现说明
+// 远端通过 docker ps 和 image inspect 预检，用 docker load 接收归档，再打唯一发布 tag。
+// mkdir、cp、mv 落盘候选与恢复文件，flock 保护写入，Compose up 强制重建并返回容器 ID。
+// DNS 在本地调用阿里云 API，远端在发布目录写意图并用 mv 提交 dns.json。
+// 站点用临时文件替换，docker exec 执行 Caddy validate 和 reload，失败恢复旧文件。
+// 容器验收用 docker inspect 和 docker exec curl，无域名时从目标机探测容器 IP。
+// DNS 与 HTTPS 在本地轮询，最终在远端用 mv 提交 current。
+// 真机核对 SSH 和镜像流、Compose 兼容性、容器内 curl、Caddy 挂载与热重载、
+// 阿里云 DNS 权限与传播、外网证书与深路由响应，以及部署中断后的恢复。
