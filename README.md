@@ -1,45 +1,69 @@
 # p7deploy
 
-把一个已经构建好的镜像发布到云主机（ECS/VPS），配好域名与证书，并管理它的启停与删除。
+把**已经构建好的镜像**发布到云主机（阿里云 ECS），配好域名与证书，之后能回滚、停启、下线、删除。
 
-面向不懂云的用户：装好账号和凭据之后，剩下的由 agent 驱动完成。
+面向不懂云的用户：凭据准备好之后，剩下的由 agent 调 CLI 完成。
 
-## 当前状态
+## 能做什么
 
-- 方案定稿：`docs/DESIGN.md`（v0.3.1，经四轮只读评审收敛）
-- CLI 骨架：`bin/p7deploy` 可运行，命令分发与 `--help` 可用，业务命令尚未实现
-- 已支持的云厂商：`aliyun`（规划中）
+| 阶段 | 命令 |
+|---|---|
+| 侦察现状 | `scan` |
+| 开主机 / 看清单 / 删主机 | `host new` / `host ls` / `host rm` |
+| 初始化（docker、网络、Caddy） | `bootstrap` |
+| 部署 | `deploy` |
+| 看状态 / 回滚 / 停启 / 下线 | `status` / `rollback` / `stop` / `start` / `down` |
+| 彻底删除 | `rm --purge` |
+| 清理本地镜像 / 远端旧发布 | `prune --local` / `prune --host` |
 
-## 边界
+一条命令完成：上传镜像、起容器、写 Caddy 站点、创建解析、签发证书、HTTPS 验收。
 
-只做「镜像已就绪 → 域名可访问」。构建、打包、测试、CI 在项目自己那边。
+## 不做什么
 
-## 用法
+- 不构建镜像、不打包、不改代码
+- 不管 CI/CD
+- 不碰 DNS 之外的服务配置
+- 不改用户自己写的站点文件、不删用户自己建的解析
+
+## 安装
 
 ```bash
-node bin/p7deploy --help
+# CLI
+npm i -g github:protocolvii/p7deploy
+
+# 技能：复制到 agent 的 skills 目录
+mkdir -p .agents/skills/p7deploy
+cp "$(npm root -g)/p7deploy/SKILL.md" .agents/skills/p7deploy/
 ```
 
-作为 agent 技能时读 `SKILL.md`；Codex 从 `.agents/skills/p7deploy` 发现。
+Codex 读 `.agents/skills/`，Claude Code 读 `.claude/skills/`，Hermes 读 `~/.hermes/skills/`。
 
-## 目录
+## 快速开始
 
-```
-bin/p7deploy            CLI 入口
-src/cli.js              命令分发
-src/commands/           各命令实现（待写）
-src/providers/          云厂商适配（aliyun 待写）
-docs/DESIGN.md          完整设计
-docs/providers/         各云的 API 与坑
-templates/              Dockerfile / compose / Caddyfile 模板
-SKILL.md                技能本体（只做路由，不含步骤）
+```bash
+p7deploy auth                  # 自己填 AccessKey，只写一次
+p7deploy scan                  # 看有什么域名、主机、区域
+p7deploy host new              # 出 plan，确认后创建
+p7deploy bootstrap --host H    # 准备好运行环境
+p7deploy deploy --host H --image myapp:tag --app myapp
 ```
 
-## 设计要点
+`deploy` 不传 `--domain` 会自动生成 `<6位>.<你的主域>`，并记住它。
 
-- 顺序由 CLI 保证，不由模型串。
-- 状态落盘：主机侧 `/srv/.p7deploy/host.json`，项目侧 `.p7deploy/state.json`。
-- 发布两阶段提交：候选包验收通过才移动 `current` 指针。
-- 镜像引用用唯一 tag + `pull_policy: never`，核对 image ID；不用 `repo@sha256`。
-- 会花钱的动作先出 plan，用户批准后执行。
-- 本地与远端清理分开认领：本地按 label，远端按发布清单。
+## 前置要求
+
+- Node.js >= 20（只在本地/CI 跑，不装到目标机）
+- 目标机 `linux/amd64`，Ubuntu 24.04
+- 应用镜像监听 `0.0.0.0:8080`（不能只监听 `127.0.0.1`）
+- 阿里云 AccessKey，具备 ECS / VPC / DNS 权限
+
+## 文档
+
+- `SKILL.md` — agent 用的完整操作指南
+- `docs/DESIGN.md` — 设计依据与决策记录
+- `docs/providers/aliyun.md` — 阿里云接口、参数与已知坑
+- `p7deploy --help` — 全部参数
+
+## 状态
+
+15 条命令均已实现，并在真实阿里云环境完成端到端验证：开机器、部署、HTTPS、换域名、回滚、下线、清理、多应用共存、多用户应用名冲突。

@@ -1,7 +1,7 @@
 {
   "name": "p7deploy",
   "version": "0.1.0",
-  "private": true,
+  "private": false,
   "description": "Ship a built web app image to a cloud host and put a domain on it.",
   "type": "module",
   "bin": {
@@ -13,6 +13,19 @@
   "scripts": {
     "start": "node ./bin/p7deploy",
     "help": "node ./bin/p7deploy --help"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "templates/",
+    "docs/",
+    "SKILL.md",
+    "AGENTS.md",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/protocolvii/p7deploy.git"
   },
   "license": "UNLICENSED",
   "dependencies": {

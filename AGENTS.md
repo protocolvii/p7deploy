@@ -6,7 +6,8 @@
 
 1. **流程顺序写在代码里**，不要写进 SKILL.md 让人或模型去串。
 2. **会花钱或会停服的动作**必须先生成 plan，绑定账户、资源、影响与预估费用，再要求显式确认。
-3. **凭据只由用户本人在终端输入**，不提供命令行参数、不回显、不写日志。
+3. **凭据只由用户本人执行 `p7deploy auth` 写入**，不提供命令行参数、不回显、不写日志。
+   不管用户在终端、IDE 插件对话还是客户端里，都必须由用户自己执行这条命令；没有凭据就停下。
 4. **镜像引用用唯一 tag + `pull_policy: never` + image ID 核对**，不要用 `repo@sha256:` 解析本地镜像。
 5. **本地清理按 label 认领，远端清理按发布清单认领**，不要按 tag 前缀扫全机。
 6. 平台固定 `linux/amd64`，是常量，不做成配置项。
@@ -23,8 +24,10 @@
 改动后至少跑：
 
 ```bash
+for f in src/*.js src/commands/*.js src/providers/*/*.js; do node --check "$f" || exit 1; done
 node bin/p7deploy --help
-node --check src/cli.js
 ```
+
+涉及远端行为的改动，要在真实主机上跑一遍 deploy 与 down，不要只看本地校验。
 
 新增命令要同时在 `src/cli.js` 的 COMMANDS 和 `docs/DESIGN.md` 的命令集里登记。
