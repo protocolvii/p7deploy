@@ -17,7 +17,15 @@ const NETWORK_NAME = 'p7-default';
 const IMAGE_PREFIX = 'ubuntu_24_04_x64';
 const PORTS = [22, 80, 443];
 const DISK = { category: 'cloud_essd', size: 40 };
-const BILLING = { instanceChargeType: 'PostPaid', internetChargeType: 'PayByTraffic' };
+const BILLING = { instanceChargeType: 'PostPaid' };
+const chargeType = charge => (charge === 'bandwidth' ? 'PayByBandwidth' : 'PayByTraffic');
+// 同规格下优先便宜系列：经济型 e > 通用算力 u1 > 其他。
+const familyRank = item => {
+  const family = String(item.instanceTypeFamily || '');
+  if (/^ecs\.e$/i.test(family)) return 0;
+  if (/^ecs\.u1$/i.test(family)) return 1;
+  return 2;
+};
 const MEMORY = new Map([['small', 2], ['medium', 4], ['large', 8]]);
 
 function fail(code, message, hint, exitCode = 2) {
@@ -25,19 +33,24 @@ function fail(code, message, hint, exitCode = 2) {
 }
 
 function options(flags) {
-  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'small', bandwidth = '5' } = flags;
+  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'small', charge = 'traffic' } = flags;
   if ((flags.plan !== undefined && flags.plan !== true) ||
       (flags.yes !== undefined && flags.yes !== true) || (flags.plan && flags.yes)) {
     fail('InvalidOptions', '确认选项不正确。', '请单独使用 --plan 或 --yes，选项后无需填写值。');
   }
+  if (!['traffic', 'bandwidth'].includes(charge)) {
+    fail('InvalidOptions', '计费方式不正确。', '--charge 只能是 traffic（按流量）或 bandwidth（固定带宽）。');
+  }
+  const bandwidth = flags.bandwidth ?? (charge === 'bandwidth' ? '5' : '100');
   if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) ||
       (zone !== undefined && (typeof zone !== 'string' || !zone.startsWith(region + '-') || !/^[a-z0-9-]+$/.test(zone))) ||
       typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$/.test(name) ||
       !MEMORY.has(spec) || typeof bandwidth !== 'string' || !/^\d+$/.test(bandwidth) ||
-      Number(bandwidth) < 1 || Number(bandwidth) > 100) {
-    fail('InvalidOptions', '主机参数不正确。', '检查区域和可用区、实例名称、规格档位及带宽（1–100 Mbps 整数）。');
+      Number(bandwidth) < 1 || Number(bandwidth) > 200) {
+    fail('InvalidOptions', '主机参数不正确。',
+      '检查区域和可用区、实例名称、规格档位，以及带宽（1–200 Mbps 整数）。');
   }
-  return { region, zone, name, spec, bandwidth: Number(bandwidth) };
+  return { region, zone, name, spec, charge, bandwidth: Number(bandwidth) };
 }
 
 function errorDetail(error) {
@@ -135,8 +148,11 @@ async function chooseZone(ecs, memory) {
     const type = await chooseType(ecs, zoneId, memory);
     if (!type) continue;
     const distance = Math.abs(type.cpuCoreCount / 2 - 1) + Math.abs(type.memorySize / memory - 1);
-    if (!best || distance < best.distance) best = { zoneId, type, distance };
-    if (distance === 0) break;
+    if (!best || distance < best.distance ||
+        (distance === best.distance && familyRank(type) < familyRank(best.type))) {
+      best = { zoneId, type, distance };
+    }
+    if (distance === 0 && familyRank(type) === 0) break;
   }
   if (!best) fail('NoAvailableZone', '没有可用区能提供所选规格。', '换个 --region，或改用 --spec medium。');
   return best;
@@ -186,14 +202,7 @@ async function chooseType(ecs, zone, memory) {
     } while (nextToken);
   }
   const distance = item => Math.abs(item.cpuCoreCount / 2 - 1) + Math.abs(item.memorySize / memory - 1);
-  // 同规格下优先便宜系列：经济型 e > 通用算力 u1 > 其他。
-  const rank = item => {
-    const family = String(item.instanceTypeFamily || '');
-    if (/^ecs\.e$/i.test(family)) return 0;
-    if (/^ecs\.u1$/i.test(family)) return 1;
-    return 2;
-  };
-  candidates.sort((a, b) => distance(a) - distance(b) || rank(a) - rank(b) ||
+  candidates.sort((a, b) => distance(a) - distance(b) || familyRank(a) - familyRank(b) ||
     a.instanceTypeId.localeCompare(b.instanceTypeId));
   return candidates[0] || null;
 }
@@ -373,7 +382,7 @@ function printPlan(plan, json, execute) {
     `阿里云账号 ${plan.accountId} / ${plan.region} / ${plan.zone}`,
     ...plan.resources.map(item => `${item.id ? '复用' : '新建'} ${item.description}${item.id ? '（' + item.id + '）' : ''}`),
     `规格 ${plan.instanceType}${plan.cpu && plan.memoryGiB ? '（' + plan.cpu + ' vCPU / ' + plan.memoryGiB + ' GiB）' : ''}，镜像 ${plan.image}`,
-    `公网带宽 ${plan.bandwidth} Mbps`,
+    `公网带宽 ${plan.bandwidth} Mbps（${plan.charge === 'bandwidth' ? '固定带宽，按带宽包月' : '按流量计费，只按实际出流量付费'}）`,
     plan.impact,
     plan.price.amount != null
       ? `预估费用 ${plan.price.amount} ${plan.price.currency}/小时`
@@ -419,14 +428,18 @@ export async function run({ flags }) {
     const imageId = existing?.imageId || image?.imageId;
     const bandwidth = existing ? existing.internetMaxBandwidthOut ?? '未知' : settings.bandwidth;
     const priceParams = {
-      zoneId: zone, instanceType, imageId, internetChargeType: BILLING.internetChargeType,
+      zoneId: zone, instanceType, imageId, internetChargeType: chargeType(settings.charge),
       internetMaxBandwidthOut: settings.bandwidth, systemDisk: DISK
     };
     const plan = {
       mode: 'plan', nextStep: flags.yes ? undefined : '确认后加 --yes 执行', accountId: account, region: settings.region, zone, instanceType,
       cpu: type?.cpuCoreCount ?? existing?.cpu, memoryGiB: type?.memorySize ?? (existing?.memory ? existing.memory / 1024 : undefined),
       image: image ? `${image.imageName}（${imageId}）` : imageId,
-      bandwidth, resources: [], impact: existing ? '复用实例，新增费用为零。' : '新实例和系统盘按量计费，公网出流量另按实际用量收费。',
+      bandwidth, charge: settings.charge, resources: [],
+      impact: existing ? '复用实例，新增费用为零。'
+        : (settings.charge === 'bandwidth'
+          ? '新实例和系统盘按量计费，公网带宽按固定带宽计费。'
+          : '新实例和系统盘按量计费，公网出流量另按实际用量收费。'),
       price: existing ? { amount: 0, currency: 'CNY', unit: 'hour' } : await quote(ecs, priceParams)
     };
     if (!existing) {
