@@ -52,7 +52,7 @@ function help() {
 
 function parse(argv) {
   const flags = Object.create(null);
-  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate']);
+  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate', 'force']);
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];

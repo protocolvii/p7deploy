@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCredentials } from '../credentials.js';
 import { readDnsMeta, revokeDns } from '../dns.js';
+import { ensureOwner } from '../owner.js';
 import { readDomains, rememberDomain } from '../domains.js';
 import { updateHosts } from '../hosts.js';
 import { local, transferImage } from '../image.js';
@@ -244,8 +245,6 @@ check_candidate "${candidate}" || exit 24`;
             await rememberDomain(app, domain);
             progress(`未指定域名，自动生成 ${domain}`);
           }
-        } else {
-          await rememberDomain(app, domain);
         }
       } else if (domain) {
         fail('没有可用的阿里云凭据，请运行 p7deploy auth 或使用 --no-dns。', 2);
@@ -313,8 +312,14 @@ if [ -n "$cur" ] && [ -f "${dir}/releases/$cur/image_id" ]; then
     printf 'CACHED=yes\\nREUSE_ID=%s\\n' "$prev"
   fi
 fi
+if [ -f ${dir}/owner.json ]; then printf 'OWNER=%s\\n' "$(cat ${dir}/owner.json)"; fi
 `);
     const active = snapshot.get('RUNNING')?.trim() ?? '';
+    const remoteOwner = snapshot.get('OWNER')?.trim();
+    const ownerId = await ensureOwner();
+    if (remoteOwner && remoteOwner !== ownerId && flags.force !== true) {
+      fail(`应用 ${app} 已由另一个部署端占用（归属 ${remoteOwner.slice(0, 8)}）。换一个 --app 名称，或确认接管后加 --force。`, 2);
+    }
     let dnsPrincipal;
     let record;
     if (domain && dns) {
@@ -375,6 +380,7 @@ ${siteGuard}
 ids=$(${running})
 [ "$(xargs <<< "$ids")" = ${quote(active)} ] || exit 23
 mkdir -p "${dir}/data" "${dir}/logs" "${dir}/releases"
+printf '%s\n' ${quote(ownerId)} > ${dir}/owner.json
 mkdir "${release}"
 ${write(release + '/docker-compose.yml', compose)}
 ${write(release + '/image_id', remoteImageId)}
@@ -511,6 +517,9 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     if (result.container.state !== 'running' || checks.get('IMAGE') !== remoteImageId ||
         !good(result.checks.root) || !good(result.checks.deep) ||
         (domain ? !dnsReady || !good(result.checks.https) : !good(checks.get('IP_HTTP')))) fail('部署验收失败。');
+
+    // 验收通过后才记住显式域名，避免失败的部署污染本地记录。
+    if (domain) await rememberDomain(app, domain);
 
     await remote('提交发布', `
 ${guard}
