@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { loadCredentials } from '../credentials.js';
+import { revokeDns } from '../dns.js';
+import { createClients } from '../providers/aliyun/client.js';
 import { local } from '../image.js';
 import { runScript } from '../ssh.js';
 
@@ -296,6 +299,20 @@ export async function run({ flags, head: command }) {
       if (already) message += '（无需操作）';
       result.state = { stop: 'stopped', start: 'running', down: 'undeployed' }[command];
       result.message = message;
+      if (command === 'down') {
+        try {
+          const credentials = await loadCredentials();
+          if (!credentials) {
+            result.warnings.push('没有阿里云凭据，未撤销解析记录。');
+          } else {
+            const revoked = await revokeDns(target, target.app, createClients(credentials, 'cn-shanghai').dns);
+            if (revoked.removed) result.message += `；已撤销解析 ${revoked.domain || ''}`.trimEnd();
+            else if (revoked.reason) result.warnings.push(`解析未撤销：${revoked.reason}`);
+          }
+        } catch (error) {
+          result.warnings.push(`解析未撤销：${error.code || error.message}`);
+        }
+      }
     }
   } catch (error) {
     process.exitCode = error.exitCode || 3;

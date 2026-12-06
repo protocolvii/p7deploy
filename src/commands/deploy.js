@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCredentials } from '../credentials.js';
+import { readDnsMeta, revokeDns } from '../dns.js';
+import { readDomains, rememberDomain } from '../domains.js';
 import { updateHosts } from '../hosts.js';
 import { local, transferImage } from '../image.js';
 import { createClients, buildRequest, dnsPkg, describeError } from '../providers/aliyun/client.js';
@@ -133,7 +135,8 @@ networks:
 }
 
 function siteFile(app, domain) {
-  return `${domain} {
+  return `# p7deploy:app=${app}
+${domain} {
   encode zstd gzip
   reverse_proxy ${app}:8080
   log {
@@ -175,9 +178,19 @@ export async function run({ flags }) {
       if (credentials) {
         dns = createClients(credentials, 'cn-shanghai').dns;
         if (!domain) {
-          domain = await autoDomain(dns, textFlag(flags['base-domain']), app);
-          result.generatedDomain = true;
-          progress(`未指定域名，自动生成 ${domain}`);
+          const saved = (await readDomains())[app];
+          if (saved) {
+            domain = saved;
+            result.reusedDomain = true;
+            progress(`复用上次的域名 ${domain}`);
+          } else {
+            domain = await autoDomain(dns, textFlag(flags['base-domain']), app);
+            result.generatedDomain = true;
+            await rememberDomain(app, domain);
+            progress(`未指定域名，自动生成 ${domain}`);
+          }
+        } else {
+          await rememberDomain(app, domain);
         }
       } else if (domain) {
         fail('没有可用的阿里云凭据，请运行 p7deploy auth 或使用 --no-dns。', 2);
@@ -223,7 +236,13 @@ export async function run({ flags }) {
     const siteGuard = domain ? `
 if [ -L "${sitePath}" ]; then exit 20; fi
 if [ -e "${sitePath}" ]; then
-  [ -f "${sitePath}" ] && [ "$(cat "${sitePath}")" = ${quote(site)} ] || exit 20
+  if [ -f "${sitePath}" ] && [ "$(head -n 1 "${sitePath}")" = "# p7deploy:app=${app}" ]; then
+    :
+  elif [ -f "${sitePath}" ] && [ "$(cat "${sitePath}")" = ${quote(site)} ]; then
+    :
+  else
+    exit 20
+  fi
 fi` : '';
     const snapshot = await remote('部署预检', `
 ${siteGuard}
@@ -314,6 +333,13 @@ printf 'ID=%s\\n' "$id"
     progress(`容器 ${app} 已启动`);
 
     if (record) {
+      // 换了域名：先撤销上一条由本工具创建的解析，避免留孤儿记录。
+      const previous = await readDnsMeta(target, app);
+      if (previous?.domain && previous.domain !== domain) {
+        const revoked = await revokeDns(target, app, dns);
+        if (revoked.removed) progress(`已撤销旧域名解析 ${previous.domain}`);
+        else if (revoked.reason) result.warnings.push(`旧域名解析未撤销：${revoked.reason}`);
+      }
       // 容器启动期间 DNS 可能变化，写入前重新检查。
       const { zone, rr, type, existing } = await dnsRecord(dns, domain, host);
       if (zone !== record.zone) fail('域名所属主域已变化，请重新部署。');
@@ -329,7 +355,7 @@ ${write(release + '/pending-dns.json', intent)}`);
       if (!recordId) fail('未能取得 DNS RecordId。');
       result.dns = { mode: existing ? 'reused' : 'created', recordId };
       await remote('保存 DNS 记录', `${guard}
-${write(release + '/dns.json', JSON.stringify({ domain, rr, recordId, value: host, createdAt }))}
+${write(release + '/dns.json', JSON.stringify({ zone, domain, rr, recordId, value: host, createdAt }))}
 mv "${release}/dns.json" "${dir}/dns.json"
 rm -f "${release}/pending-dns.json"`);
     }
