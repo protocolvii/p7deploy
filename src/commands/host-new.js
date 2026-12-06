@@ -17,40 +17,39 @@ const NETWORK_NAME = 'p7-default';
 const IMAGE_PREFIX = 'ubuntu_24_04_x64';
 const PORTS = [22, 80, 443];
 const DISK = { category: 'cloud_essd', size: 40 };
-const BILLING = { instanceChargeType: 'PostPaid' };
-const chargeType = charge => (charge === 'bandwidth' ? 'PayByBandwidth' : 'PayByTraffic');
-// 同规格下优先便宜系列：经济型 e > 通用算力 u1 > 其他。
+const BILLING = { instanceChargeType: 'PostPaid', internetChargeType: 'PayByTraffic' };
+// 按流量计费时，带宽峰值本身不额外收费，直接给到上限，不做限制。
+const MAX_BANDWIDTH = 100;
+const PREFERRED_FAMILIES = ['ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
+const SPEC_MEMORY = new Map([['small', 2], ['medium', 4], ['large', 8]]);
+const AMD_ORDER = ['ecs.c9a', 'ecs.c8a', 'ecs.c7a', 'ecs.c6a'];
+// 规格族优先级：AMD 计算型按代数新到旧，其次其他 AMD，最后其他。
 const familyRank = item => {
   const family = String(item.instanceTypeFamily || '');
-  if (/^ecs\.e$/i.test(family)) return 0;
-  if (/^ecs\.u1$/i.test(family)) return 1;
-  return 2;
+  const index = AMD_ORDER.indexOf(family);
+  if (index >= 0) return index;
+  if (/^ecs\.[cgr]\d+a$/i.test(family)) return AMD_ORDER.length;
+  return AMD_ORDER.length + 1;
 };
-const MEMORY = new Map([['small', 2], ['medium', 4], ['large', 8]]);
 
 function fail(code, message, hint, exitCode = 2) {
   throw Object.assign(new Error(message), { code, hint, exitCode });
 }
 
 function options(flags) {
-  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'small', charge = 'traffic' } = flags;
+  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'medium' } = flags;
   if ((flags.plan !== undefined && flags.plan !== true) ||
       (flags.yes !== undefined && flags.yes !== true) || (flags.plan && flags.yes)) {
     fail('InvalidOptions', '确认选项不正确。', '请单独使用 --plan 或 --yes，选项后无需填写值。');
   }
-  if (!['traffic', 'bandwidth'].includes(charge)) {
-    fail('InvalidOptions', '计费方式不正确。', '--charge 只能是 traffic（按流量）或 bandwidth（固定带宽）。');
-  }
-  const bandwidth = flags.bandwidth ?? (charge === 'bandwidth' ? '5' : '100');
   if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) ||
       (zone !== undefined && (typeof zone !== 'string' || !zone.startsWith(region + '-') || !/^[a-z0-9-]+$/.test(zone))) ||
       typeof name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.:-]{1,127}$/.test(name) ||
-      !MEMORY.has(spec) || typeof bandwidth !== 'string' || !/^\d+$/.test(bandwidth) ||
-      Number(bandwidth) < 1 || Number(bandwidth) > 200) {
+      !SPEC_MEMORY.has(spec)) {
     fail('InvalidOptions', '主机参数不正确。',
-      '检查区域和可用区、实例名称、规格档位，以及带宽（1–200 Mbps 整数）。');
+      '检查区域、可用区、实例名称，规格档位为 small（2C2G）/ medium（2C4G）/ large（2C8G）。');
   }
-  return { region, zone, name, spec, charge, bandwidth: Number(bandwidth) };
+  return { region, zone, name, spec, bandwidth: MAX_BANDWIDTH };
 }
 
 function errorDetail(error) {
@@ -140,6 +139,50 @@ async function inventory(ecs, zoneId) {
   return body.availableZones?.availableZone || [];
 }
 
+async function availableInstanceTypes(ecs, zoneId) {
+  const zones = await inventory(ecs, zoneId);
+  const resources = zones.find(item => item.zoneId === zoneId)?.availableResources?.availableResource || [];
+  return [...new Set(resources.filter(resource => resource.type === 'InstanceType')
+    .flatMap(resource => resource.supportedResources?.supportedResource || [])
+    .filter(item => item.status === 'Available' && item.value)
+    .map(item => item.value))];
+}
+
+async function preferredType(ecs, ids, memory) {
+  for (const family of PREFERRED_FAMILIES) {
+    const body = await ecs('DescribeInstanceTypes', { instanceTypeFamily: family });
+    const hit = (body.instanceTypes?.instanceType || []).find(item =>
+      ids.includes(item.instanceTypeId) && item.cpuCoreCount === 2 && item.memorySize === memory);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+async function chooseType(ecs, zone, memory) {
+  const ids = await availableInstanceTypes(ecs, zone);
+  const preferred = await preferredType(ecs, ids, memory);
+  if (preferred) return preferred;
+  const candidates = [];
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    let nextToken;
+    do {
+      const body = await ecs('DescribeInstanceTypes', { instanceTypes: ids.slice(offset, offset + 50), nextToken });
+      for (const item of body.instanceTypes?.instanceType || []) {
+        const family = String(item.instanceTypeFamily || item.instanceTypeId || '');
+        if (/^(ecs\.t|t[56])/i.test(family)) continue;
+        if (!/^(x86|x86_64|amd64)$/i.test(item.cpuArchitecture || '')) continue;
+        if (!Number.isFinite(item.cpuCoreCount) || !Number.isFinite(item.memorySize)) continue;
+        candidates.push(item);
+      }
+      nextToken = body.nextToken;
+    } while (nextToken);
+  }
+  const distance = item => Math.abs(item.cpuCoreCount / 2 - 1) + Math.abs(item.memorySize / memory - 1);
+  candidates.sort((a, b) => distance(a) - distance(b) || familyRank(a) - familyRank(b) ||
+    a.instanceTypeId.localeCompare(b.instanceTypeId));
+  return candidates[0] || null;
+}
+
 async function chooseZone(ecs, memory) {
   const body = await ecs('DescribeZones', { instanceChargeType: BILLING.instanceChargeType });
   const zones = (body.zones?.zone || []).map(item => item.zoneId);
@@ -154,7 +197,7 @@ async function chooseZone(ecs, memory) {
     }
     if (distance === 0 && familyRank(type) === 0) break;
   }
-  if (!best) fail('NoAvailableZone', '没有可用区能提供所选规格。', '换个 --region，或改用 --spec medium。');
+  if (!best) fail('NoAvailableZone', '没有可用区能提供所选规格。', '换 --region 或 --spec。');
   return best;
 }
 
@@ -178,33 +221,6 @@ async function chooseImage(ecs) {
     if (images.length < 100) break;
   }
   fail('ImageUnavailable', '未找到可用的 Ubuntu 24.04 x86_64 公共镜像。', '请换区域后重试。');
-}
-
-async function chooseType(ecs, zone, memory) {
-  const zones = await inventory(ecs, zone);
-  const resources = zones.find(item => item.zoneId === zone)?.availableResources?.availableResource || [];
-  const ids = [...new Set(resources.filter(resource => resource.type === 'InstanceType')
-    .flatMap(resource => resource.supportedResources?.supportedResource || [])
-    .filter(item => item.status === 'Available' && item.value)
-    .map(item => item.value))];
-  const candidates = [];
-  for (let offset = 0; offset < ids.length; offset += 50) {
-    let nextToken;
-    do {
-      const body = await ecs('DescribeInstanceTypes', { instanceTypes: ids.slice(offset, offset + 50), nextToken });
-      for (const item of body.instanceTypes?.instanceType || []) {
-        if (/^(ecs\.t|t[56])/i.test(item.instanceTypeFamily || item.instanceTypeId) ||
-            !/^(x86|x86_64|amd64)$/i.test(item.cpuArchitecture) ||
-            !Number.isFinite(item.cpuCoreCount) || !Number.isFinite(item.memorySize)) continue;
-        candidates.push(item);
-      }
-      nextToken = body.nextToken;
-    } while (nextToken);
-  }
-  const distance = item => Math.abs(item.cpuCoreCount / 2 - 1) + Math.abs(item.memorySize / memory - 1);
-  candidates.sort((a, b) => distance(a) - distance(b) || familyRank(a) - familyRank(b) ||
-    a.instanceTypeId.localeCompare(b.instanceTypeId));
-  return candidates[0] || null;
 }
 
 async function quote(ecs, params) {
@@ -405,7 +421,7 @@ export async function run({ flags }) {
     let localExists, ports, image, type;
     let zone = existing?.zoneId || settings.zone;
     if (!zone) {
-      const picked = await chooseZone(ecs, MEMORY.get(settings.spec));
+      const picked = await chooseZone(ecs, SPEC_MEMORY.get(settings.spec));
       zone = picked.zoneId;
       type = picked.type;
     }
@@ -420,7 +436,7 @@ export async function run({ flags }) {
       }
       ports = await missingPorts(ecs, found.group);
       image = await chooseImage(ecs);
-      if (!type) type = await chooseType(ecs, zone, MEMORY.get(settings.spec));
+      if (!type) type = await chooseType(ecs, zone, SPEC_MEMORY.get(settings.spec));
       if (!type) fail('NoAvailableType', '所选可用区没有合适规格。', '换 --zone，或改用 --spec medium。');
     }
 
@@ -428,18 +444,16 @@ export async function run({ flags }) {
     const imageId = existing?.imageId || image?.imageId;
     const bandwidth = existing ? existing.internetMaxBandwidthOut ?? '未知' : settings.bandwidth;
     const priceParams = {
-      zoneId: zone, instanceType, imageId, internetChargeType: chargeType(settings.charge),
+      zoneId: zone, instanceType, imageId, internetChargeType: BILLING.internetChargeType,
       internetMaxBandwidthOut: settings.bandwidth, systemDisk: DISK
     };
     const plan = {
       mode: 'plan', nextStep: flags.yes ? undefined : '确认后加 --yes 执行', accountId: account, region: settings.region, zone, instanceType,
       cpu: type?.cpuCoreCount ?? existing?.cpu, memoryGiB: type?.memorySize ?? (existing?.memory ? existing.memory / 1024 : undefined),
       image: image ? `${image.imageName}（${imageId}）` : imageId,
-      bandwidth, charge: settings.charge, resources: [],
+      bandwidth, resources: [],
       impact: existing ? '复用实例，新增费用为零。'
-        : (settings.charge === 'bandwidth'
-          ? '新实例和系统盘按量计费，公网带宽按固定带宽计费。'
-          : '新实例和系统盘按量计费，公网出流量另按实际用量收费。'),
+        : '新实例和系统盘按量计费，公网按流量计费（只按实际出流量收费）。',
       price: existing ? { amount: 0, currency: 'CNY', unit: 'hour' } : await quote(ecs, priceParams)
     };
     if (!existing) {
