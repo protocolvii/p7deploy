@@ -479,15 +479,21 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
         result.warnings.push('等待 DNS 解析超时。');
         progress('警告：等待 DNS 解析超时。');
       }
+      // 保留最后一次观测到的状态码，验收失败时用它给出可诊断的提示。
+      let lastHttps = null;
       const https = await poll(300, async remaining => {
         const budget = Math.min(10_000, remaining);
         const response = await local('curl', ['-q', '--noproxy', '*', '-sI', '-m', String(budget / 1000),
           '-o', '/dev/null', '-w', '%{http_code} %{remote_ip}', `https://${domain}/`], budget + 100);
         const [code, ip] = response.split(' ');
+        lastHttps = code || lastHttps;
+        // TLS 已通但上游 5xx：Caddy 到了，应用连不上，继续等没有意义。
+        if (/^5\d\d$/.test(code) && sameIP(ip, host)) return `ERR:${code}`;
         return good(code) && sameIP(ip, host) ? code : null;
       });
-      result.checks.https = https;
-      if (https) progress('证书已签发');
+      const httpsOk = https && !String(https).startsWith('ERR:');
+      result.checks.https = httpsOk ? https : (https ? String(https).slice(4) : lastHttps);
+      if (httpsOk) progress('证书已签发');
     }
 
     const checks = await remote('容器验收', `
@@ -514,9 +520,21 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     result.container.state = checks.get('RUNNING') === 'true' ? 'running' : 'stopped';
     result.checks.root = checks.get('ROOT') || null;
     result.checks.deep = checks.get('DEEP') || null;
-    if (result.container.state !== 'running' || checks.get('IMAGE') !== remoteImageId ||
-        !good(result.checks.root) || !good(result.checks.deep) ||
-        (domain ? !dnsReady || !good(result.checks.https) : !good(checks.get('IP_HTTP')))) fail('部署验收失败。');
+    const failures = [];
+    if (result.container.state !== 'running') failures.push('容器未运行');
+    if (checks.get('IMAGE') !== remoteImageId) failures.push('容器镜像与本次发布不一致');
+    if (!good(result.checks.root)) failures.push(`首页检查未通过（${result.checks.root || '无响应'}）`);
+    if (!good(result.checks.deep)) failures.push(`深路由检查未通过（${result.checks.deep || '无响应'}）`);
+    if (domain && !dnsReady) failures.push('解析未生效');
+    if (domain && !good(result.checks.https)) failures.push(`HTTPS 未通过（${result.checks.https || '无响应'}）`);
+    if (!domain && !good(checks.get('IP_HTTP'))) failures.push(`直连检查未通过（${checks.get('IP_HTTP') || '无响应'}）`);
+    if (failures.length) {
+      const https = String(result.checks.https ?? checks.get('IP_HTTP') ?? '');
+      const hint = https === '502'
+        ? '502 通常意味着应用只在 127.0.0.1 或非 8080 端口上监听，Caddy 从容器外连不上。请让镜像监听 0.0.0.0:8080。'
+        : '';
+      fail(`部署验收失败：${failures.join('；')}。${hint}`);
+    }
 
     // 验收通过后才记住显式域名，避免失败的部署污染本地记录。
     if (domain) await rememberDomain(app, domain);
