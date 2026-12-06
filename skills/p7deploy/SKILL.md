@@ -1,6 +1,6 @@
 ---
 name: p7deploy
-description: "Use when shipping a built web image to a cloud host with a domain."
+description: "用 p7deploy 将本地已构建的 Docker Web 镜像发布到阿里云 ECS，配置域名和 HTTPS。用户说「帮我把这个上线」「部署到阿里云」「发布到服务器」「买台服务器放上去」「绑域名」或「换域名」时使用。Use when shipping a built web image to a cloud host with a domain, or when asked to go live, deploy to Alibaba Cloud ECS, set up a server for a Docker image, or attach or change a domain."
 ---
 
 # p7deploy
@@ -67,6 +67,12 @@ p7deploy auth
 | 删机器 | `host rm` | 只删本工具创建的，机器上还有项目时拒绝 |
 
 `scan` 只读，任何时候都可以先跑一遍。
+
+### 上手示例
+
+- **「我就有个 `shop:prod-a1b2c3` 镜像，帮我上线。」** → 用 `docker image inspect --format '{{.Os}}/{{.Architecture}}' shop:prod-a1b2c3` 确认镜像存在且是 `linux/amd64`。用 `p7deploy scan` 查看账号里有哪些主机和域名，据此和用户确认用哪台主机、怎么选域名。缺凭据就停下来请用户本人执行 `p7deploy auth`。如果用户选新开主机，按下文的计划确认规则处理。
+- **「我已经有台 ECS，公网 IP 是 `203.0.113.10`，把 `shop:prod-a1b2c3` 放上去，域名用 `shop.example.com`。」** → 用 `p7deploy host ls` 核对已知主机。主机需要初始化时，用 `p7deploy bootstrap --host 203.0.113.10` 做接入检查和初始化。主机已就绪且域名可用时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain shop.example.com` 发起发布。
+- **「上次部署的商城，版本不变，域名换成 `store.example.com`。」** → 从项目档案确认原主机、应用名和镜像引用。比如用 `p7deploy status --host 203.0.113.10 --app shop` 核对当前发布，确认本地镜像 ID 与当前版本一致。新域名符合下文规则时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain store.example.com` 发起换域名。若 CLI 返回停服计划，等用户明确同意后再确认执行。
 
 ### 带成本或停服的动作
 
@@ -137,3 +143,7 @@ p7deploy auth
 `0` 成功 · `2` 需要用户操作或决定 · `3` 可重试失败 · `4` 需人工恢复
 
 拿到 `2` 不要原样重试，先看提示要用户做什么。
+
+## 自检
+
+`description` 现在说明本地 Docker Web 镜像发布到阿里云 ECS 的用途，并覆盖中英文的上线、部署、准备服务器和绑定或更换域名请求。选用这些词是为了匹配用户描述目标时的常用说法，同时用 Docker 镜像和 ECS 明确适用范围。上手示例覆盖只有镜像、已有 ECS、保持版本只换域名三种情况。
