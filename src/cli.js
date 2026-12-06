@@ -32,6 +32,25 @@ const IMPLEMENTED = {
   prune: './commands/release.js'
 };
 
+const PARAMS = {
+  auth: ['--provider <aliyun>', '（AccessKey 交互输入，不接受命令行参数）'],
+  scan: ['--region <id>', '--json'],
+  'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--yes', '--json'],
+  'host ls': ['--json'],
+  'host rm': ['<name|id>', '--stopped', '--released', '--yes', '--approve-plan <token>', '--json'],
+  bootstrap: ['--host <ip>', '--mirror <url 或 prefix:url>', '--json'],
+  deploy: ['--host <ip>', '--image <ref>', '--app <name>', '--domain <fqdn>', '--base-domain <zone>',
+    '--no-dns', '--approve-plan <token>', '--forget-candidate', '--force', '--json'],
+  status: ['--host <ip>', '--app <name>', '--json'],
+  rollback: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
+  stop: ['--host <ip>', '--app <name>', '--json'],
+  start: ['--host <ip>', '--app <name>', '--json'],
+  down: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
+  'rm --purge': ['--host <ip>', '--app <name>', '--purge', '--approve-plan <token>', '--json'],
+  'prune --local': ['--apply', '--json'],
+  'prune --host': ['--host <ip>', '--app <name>', '--apply', '--keep <n>', '--json']
+};
+
 function help() {
   const width = Math.max(...COMMANDS.map(([name]) => name.length)) + 2;
   const lines = [
@@ -44,10 +63,30 @@ function help() {
     '',
     `云厂商：--provider <${PROVIDERS.join('|')}>（默认 aliyun）`,
     '',
+    '每条命令的参数：p7deploy <命令> --help',
+    '',
     '输出约定：stdout 只出结果，进度走 stderr；--json 给结构化输出。',
     '退出码：0 成功 / 2 需用户操作 / 3 可重试失败 / 4 需要人工恢复。'
   ];
   process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+function commandHelp(name) {
+  const params = PARAMS[name];
+  if (!params) {
+    process.stderr.write(`未知命令：${name}\n运行 p7deploy --help 查看可用命令。\n`);
+    process.exit(2);
+  }
+  const width = Math.max(...params.map(param => param.length)) + 2;
+  const lines = [
+    `p7deploy ${name}`,
+    '',
+    '参数：',
+    ...params.map(param => `  ${param.padEnd(width)}`),
+    '',
+    '通用：--provider <aliyun>；--json 输出结构化结果。'
+  ];
+  process.stdout.write(`${lines.join('\n').replace(/[ \t]+$/gm, '')}\n`);
 }
 
 function parse(argv) {
@@ -73,12 +112,25 @@ function parse(argv) {
 }
 
 export async function cli(argv) {
-  if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
+  if (argv.length === 0) {
     help();
     return;
   }
 
   const { flags, positional } = parse(argv);
+  if (flags.help === true || flags.h === true) {
+    const name = positional.join(' ').trim();
+    if (!name) {
+      help();
+    } else if (PARAMS[name]) {
+      commandHelp(name);
+    } else {
+      const base = positional[0];
+      const candidate = Object.keys(PARAMS).find(key => key === base || key.startsWith(`${base} `));
+      commandHelp(candidate || name);
+    }
+    return;
+  }
   const provider = flags.provider || 'aliyun';
 
   if (!PROVIDERS.includes(provider)) {

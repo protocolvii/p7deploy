@@ -46,7 +46,6 @@ rm -rf /tmp/p7deploy-src
 |---|---|---|
 | Codex | `.agents/skills/p7deploy/` | `~/.agents/skills/p7deploy/` |
 | Claude Code | `.claude/skills/p7deploy/` | `~/.claude/skills/p7deploy/` |
-| Hermes | `.hermes/skills/` 或 `.agents/skills/` | `~/.hermes/skills/p7deploy/` |
 
 装完重启客户端才会被发现。
 
@@ -55,12 +54,14 @@ rm -rf /tmp/p7deploy-src
 ```bash
 p7deploy auth                  # 自己填 AccessKey，只写一次
 p7deploy scan                  # 看有什么域名、主机、区域
-p7deploy host new              # 出 plan，确认后创建
+p7deploy host new              # 只出计划，确认后加 --yes 才创建
 p7deploy bootstrap --host H    # 准备好运行环境
 p7deploy deploy --host H --image myapp:tag --app myapp
 ```
 
-`deploy` 不传 `--domain` 会自动生成 `<6位>.<你的主域>`，并记住它。
+- `host new` 默认只打印计划（规格、区域、预估费用），同意后加 `--yes` 执行
+- 容器已在运行时，`deploy` 也先出计划，确认后带 `--approve-plan <token>` 执行
+- `deploy` 不传 `--domain` 会生成 `<6位>.<你的主域>` 并记住它，前提是账号里有可用域名；已记住的域名优先复用
 
 ## 前置要求
 
@@ -74,7 +75,7 @@ p7deploy deploy --host H --image myapp:tag --app myapp
 - `skills/p7deploy/SKILL.md` — agent 用的完整操作指南
 - `docs/DESIGN.md` — 设计依据与决策记录
 - `docs/providers/aliyun.md` — 阿里云接口、参数与已知坑
-- `p7deploy --help` — 全部参数
+- `p7deploy <命令> --help` — 该命令的全部参数
 
 ## 状态
 
