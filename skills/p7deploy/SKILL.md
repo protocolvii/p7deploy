@@ -5,7 +5,7 @@ description: "Use when shipping a built web image to a cloud host with a domain.
 
 # p7deploy
 
-把**已经构建好的镜像**变成可访问的域名，并管理它的生命周期：开机器、初始化、部署、换域名、回滚、停启、下线、删除。
+本技能调用 `p7deploy` CLI，将本地已构建的 Docker 镜像发布到阿里云 ECS，配置域名和 HTTPS，并管理发布的生命周期。
 
 命令和参数：每条命令的完整参数用 `p7deploy <命令> --help` 查。
 
