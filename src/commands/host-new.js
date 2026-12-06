@@ -7,6 +7,7 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import openapi from '@alicloud/openapi-client';
+import { updateHosts } from '../hosts.js';
 import { loadCredentials, requireCredentials } from '../credentials.js';
 import { buildRequest, createClients, describeError, ecsPkg, vpcPkg } from '../providers/aliyun/client.js';
 
@@ -61,7 +62,7 @@ function errorDetail(error) {
   };
 }
 
-async function accountId(credentials) {
+export async function accountId(credentials) {
   const client = new openapi.default(new openapi.Config({
     accessKeyId: credentials.accessKeyId,
     accessKeySecret: credentials.accessKeySecret,
@@ -78,7 +79,7 @@ async function accountId(credentials) {
   return response.body.AccountId;
 }
 
-function caller(client, pkg, regionId) {
+export function caller(client, pkg, regionId) {
   return async (api, params = {}, remaining) => {
     const method = api[0].toLowerCase() + api.slice(1);
     const request = buildRequest(pkg, api, { regionId, ...params });
@@ -384,10 +385,12 @@ async function ready(ecs, id) {
     const item = body.instances?.instance?.find(entry => entry.instanceId === id);
     if (item?.status === 'Running' && item.publicIpAddress?.ipAddress?.[0]) return item;
   }, 'InstanceTimeout', `请在控制台检查实例 ${id} 的运行状态和公网 IP，再重试。`);
-  const ip = instance.publicIpAddress.ipAddress[0];
+  return instance.publicIpAddress.ipAddress[0];
+}
+
+async function waitForSsh(ip, id) {
   await poll(60, remaining => probe(ip, remaining), 'SshTimeout',
     `请核对实例 ${id} 的安全组和 SSH 服务（公网 IP ${ip}）。`);
-  return ip;
 }
 
 function printPlan(plan, json, execute) {
@@ -480,6 +483,20 @@ export async function run({ flags }) {
       });
     }
     const ip = await ready(ecs, result.id);
+    if (!result.reused) {
+      try {
+        await updateHosts(hosts => {
+          hosts[settings.name] = {
+            name: settings.name, instanceId: result.id, ip, region: settings.region, zone,
+            instanceType, accountId: account, createdBy: true, createdAt: new Date().toISOString(), projects: []
+          };
+        });
+      } catch {
+        fail('HostInventoryWriteFailed', `实例 ${result.id} 已运行，但主机清单写入失败。`,
+          '检查 ~/.p7deploy 的权限及 hosts.lock 是否在使用，并在控制台核对实例。', 4);
+      }
+    }
+    await waitForSsh(ip, result.id);
     process.stdout.write(flags.json
       ? JSON.stringify({ ...result, region: settings.region, ip }) + '\n'
       : `${result.reused ? '复用' : '新建'} 实例 ${result.id}，公网 IP ${ip}，TCP 22 已就绪。\n`);

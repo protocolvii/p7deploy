@@ -5,7 +5,7 @@ const COMMANDS = [
   ['scan', '只读侦察：域名 / 主机 / 网络 / 安全组 / keypair'],
   ['host new', '新建主机（先出 plan，--yes 才执行）'],
   ['host ls', '列出已知主机'],
-  ['host rm <id>', '删除主机（--stopped 保盘 / --released 释放）'],
+  ['host rm <name|id>', '删除主机（--stopped 保盘 / --released 释放）'],
   ['bootstrap', '初始化目标机：网络、docker、caddy'],
   ['deploy', '上传镜像 + 起容器 + 配站点 + 验收'],
   ['status', '当前部署状态'],
@@ -21,13 +21,15 @@ const COMMANDS = [
 const IMPLEMENTED = {
   auth: './commands/auth.js',
   scan: './commands/scan.js',
-  host: './commands/host-new.js',
   bootstrap: './commands/bootstrap.js',
   deploy: './commands/deploy.js',
   status: './commands/lifecycle.js',
   stop: './commands/lifecycle.js',
   start: './commands/lifecycle.js',
-  down: './commands/lifecycle.js'
+  down: './commands/lifecycle.js',
+  rollback: './commands/release.js',
+  rm: './commands/release.js',
+  prune: './commands/release.js'
 };
 
 function help() {
@@ -49,14 +51,15 @@ function help() {
 }
 
 function parse(argv) {
-  const flags = {};
+  const flags = Object.create(null);
+  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply']);
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token.startsWith('--')) {
       const key = token.slice(2);
       const next = argv[i + 1];
-      if (next && !next.startsWith('--')) {
+      if (!switches.has(key) && next && !next.startsWith('--')) {
         flags[key] = next;
         i += 1;
       } else {
@@ -89,8 +92,11 @@ export async function cli(argv) {
     return;
   }
 
-  if (IMPLEMENTED[head] && (head !== 'host' || (rest.length === 1 && rest[0] === 'new'))) {
-    const module = await import(IMPLEMENTED[head]);
+  const command = head === 'host'
+    ? ({ new: './commands/host-new.js', ls: './commands/hosts.js', rm: './commands/hosts.js' })[rest[0]]
+    : Object.hasOwn(IMPLEMENTED, head) && IMPLEMENTED[head];
+  if (typeof command === 'string' && (head !== 'host' || rest[0] !== 'new' || rest.length === 1)) {
+    const module = await import(command);
     await module.run({ flags, positional: rest, head, provider });
     return;
   }

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCredentials } from '../credentials.js';
+import { updateHosts } from '../hosts.js';
 import { local, transferImage } from '../image.js';
 import { createClients, buildRequest, dnsPkg, describeError } from '../providers/aliyun/client.js';
 import { runScript } from '../ssh.js';
@@ -415,6 +416,18 @@ ${guard}
 mv "${release}/current" "${dir}/releases/current"
 rm -f "${candidate}"
 `);
+    try {
+      await updateHosts(hosts => {
+        const entry = Object.values(hosts).find(item => item.ip === host);
+        if (!entry) return;
+        entry.projects = Array.isArray(entry.projects) ? entry.projects : [];
+        const existing = entry.projects.find(item => item.app === app);
+        if (existing) existing.domain = domain;
+        else entry.projects.push({ app, domain });
+      });
+    } catch {
+      result.warnings.push('主机清单里的项目记录没有更新。');
+    }
     result.ready = true;
     if (!flags.json) {
       process.stdout.write(domain ? `验收通过：可以访问 https://${domain}\n`
