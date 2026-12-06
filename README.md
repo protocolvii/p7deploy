@@ -27,16 +27,28 @@
 
 ## 安装
 
+CLI 和 skill 是两个独立产物，装一个不会带来另一个。
+
 ```bash
-# CLI
+# 1. CLI
 npm i -g github:protocolvii/p7deploy
 
-# 技能：复制到 agent 的 skills 目录
-mkdir -p .agents/skills/p7deploy
-cp "$(npm root -g)/p7deploy/SKILL.md" .agents/skills/p7deploy/
+# 2. skill：取仓库里的 skills/p7deploy 整个目录
+git clone --depth 1 https://github.com/protocolvii/p7deploy /tmp/p7deploy-src
+mkdir -p .agents/skills
+cp -r /tmp/p7deploy-src/skills/p7deploy .agents/skills/
+rm -rf /tmp/p7deploy-src
 ```
 
-Codex 读 `.agents/skills/`，Claude Code 读 `.claude/skills/`，Hermes 读 `~/.hermes/skills/`。
+放哪由客户端决定：
+
+| 客户端 | 项目级 | 用户级 |
+|---|---|---|
+| Codex | `.agents/skills/p7deploy/` | `~/.agents/skills/p7deploy/` |
+| Claude Code | `.claude/skills/p7deploy/` | `~/.claude/skills/p7deploy/` |
+| Hermes | `.hermes/skills/` 或 `.agents/skills/` | `~/.hermes/skills/p7deploy/` |
+
+装完重启客户端才会被发现。
 
 ## 快速开始
 
@@ -59,7 +71,7 @@ p7deploy deploy --host H --image myapp:tag --app myapp
 
 ## 文档
 
-- `SKILL.md` — agent 用的完整操作指南
+- `skills/p7deploy/SKILL.md` — agent 用的完整操作指南
 - `docs/DESIGN.md` — 设计依据与决策记录
 - `docs/providers/aliyun.md` — 阿里云接口、参数与已知坑
 - `p7deploy --help` — 全部参数

@@ -16,12 +16,7 @@
   },
   "files": [
     "bin/",
-    "src/",
-    "templates/",
-    "docs/",
-    "SKILL.md",
-    "AGENTS.md",
-    "README.md"
+    "src/"
   ],
   "repository": {
     "type": "git",
