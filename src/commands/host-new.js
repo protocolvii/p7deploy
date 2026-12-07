@@ -1,13 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile } from 'node:fs/promises';
+import { access, chmod, link, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import openapi from '@alicloud/openapi-client';
-import { approveHostPlan } from '../host-plan.js';
+import { approveHostPlan, hostPlanToken } from '../host-plan.js';
 import { runScript } from '../ssh.js';
 import { updateHosts } from '../hosts.js';
 import { loadCredentials, requireCredentials } from '../credentials.js';
@@ -124,13 +124,6 @@ function networkQueries(ecs, vpc, zone) {
   };
 }
 
-async function findKey(ecs) {
-  return findNamed(async page => {
-    const body = await ecs('DescribeKeyPairs', { ...page, keyPairName: KEY_NAME });
-    return { items: body.keyPairs?.keyPair || [], total: body.totalCount };
-  }, item => item.keyPairName === KEY_NAME);
-}
-
 async function findInstance(ecs, name) {
   return findNamed(async page => {
     const body = await ecs('DescribeInstances', { ...page, instanceName: name });
@@ -245,9 +238,9 @@ async function quote(ecs, params) {
   }
 }
 
-async function keyExists() {
+async function keyExists(path) {
   try {
-    await access(KEY_FILE);
+    await access(path);
     return true;
   } catch (error) {
     if (error.code === 'ENOENT') return false;
@@ -255,36 +248,66 @@ async function keyExists() {
   }
 }
 
-async function checkKey(remote, localExists) {
-  if (!remote) return;
-  if (!localExists) {
-    fail('LocalKeyMissing', '云端已有 p7-deploy，但本地缺少对应私钥。', '请恢复对应的本地密钥文件。');
-  }
-  const { stdout } = await sshKeygen('ssh-keygen', ['-E', 'md5', '-lf', KEY_FILE + '.pub']);
-  const normalize = value => value.replace(/^MD5:/i, '').replaceAll(':', '').toLowerCase();
-  const local = normalize(stdout.trim().split(/\s+/)[1] || '');
-  if (!local || local !== normalize(remote.keyPairFingerPrint || '')) {
-    fail('KeyMismatch', '本机公钥与云端 p7-deploy 的指纹不一致。', '请恢复与云端密钥对匹配的本机密钥。');
+const PUBLIC_KEY_FILE = KEY_FILE + '.pub';
+const localKeyResource = action => ({ description: `本机 SSH 密钥 ~/.ssh/p7deploy_ed25519（${action}）`, change: '本地准备' });
+
+async function prepareLocalKey() {
+  const [hasPrivateKey, hasPublicKey] = await Promise.all([keyExists(KEY_FILE), keyExists(PUBLIC_KEY_FILE)]);
+  if (hasPrivateKey && hasPublicKey) return;
+
+  const directory = dirname(KEY_FILE);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const temporary = await mkdtemp(join(directory, '.p7deploy-'));
+  const key = join(temporary, 'key');
+  try {
+    if (hasPrivateKey) {
+      // 公钥可以从原私钥恢复，已开通的主机仍可使用这把私钥。
+      const { stdout } = await sshKeygen('ssh-keygen', ['-y', '-P', '', '-f', KEY_FILE], { timeout: 10000 });
+      await writeFile(key + '.pub', stdout);
+    } else {
+      await sshKeygen('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key], { timeout: 10000 });
+      await chmod(key, 0o600);
+      // 排他写入私钥，避免覆盖另一个进程刚生成的密钥。
+      await link(key, KEY_FILE);
+    }
+    await rename(key + '.pub', PUBLIC_KEY_FILE);
+    return localKeyResource(hasPrivateKey ? '恢复公钥' : '新建');
+  } finally {
+    await rm(temporary, { recursive: true, force: true });
   }
 }
 
-async function ensureKey(ecs, remote, localExists, plannedPublicKey) {
-  await checkKey(remote, localExists);
-  if (remote) return;
-  if (!localExists) {
-    await mkdir(dirname(KEY_FILE), { recursive: true, mode: 0o700 });
-    await sshKeygen('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', KEY_FILE], { timeout: 10000 });
+const normalizeFingerprint = value => value.replace(/^MD5:/i, '').replaceAll(':', '').toLowerCase();
+
+async function resolveKey(ecs) {
+  const { stdout } = await sshKeygen('ssh-keygen', ['-E', 'md5', '-lf', PUBLIC_KEY_FILE]);
+  const fingerprint = normalizeFingerprint(stdout.trim().split(/\s+/)[1] || '');
+  const publicKeyBody = (await readFile(PUBLIC_KEY_FILE, 'utf8')).trim();
+  const publicKey = Buffer.from(publicKeyBody.split(/\s+/)[1], 'base64');
+  const localKeyHash = createHash('sha256').update(publicKey).digest('hex');
+  const pageSize = 50;
+  const keys = [];
+  for (let pageNumber = 1; ; pageNumber += 1) {
+    const body = await ecs('DescribeKeyPairs', { pageNumber, pageSize });
+    const items = body.keyPairs?.keyPair || [];
+    keys.push(...items);
+    if (!items.length || (body.totalCount == null ? items.length < pageSize : keys.length >= body.totalCount)) break;
   }
-  const publicKeyBody = plannedPublicKey ?? (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
+  const matching = keys.find(item => fingerprint && normalizeFingerprint(item.keyPairFingerPrint || '') === fingerprint);
+  const name = matching?.keyPairName ?? (keys.some(item => item.keyPairName === KEY_NAME)
+    ? `${KEY_NAME}-${localKeyHash.slice(0, 8)}`
+    : KEY_NAME);
+  return { name, fingerprint, localKeyHash, publicKeyBody, imported: Boolean(matching) };
+}
+
+async function ensureKey(ecs, key) {
+  if (key.imported) return;
   try {
-    await ecs('ImportKeyPair', { keyPairName: KEY_NAME, publicKeyBody });
+    await ecs('ImportKeyPair', { keyPairName: key.name, publicKeyBody: key.publicKeyBody });
   } catch (error) {
-    if (/public.?key|key.?pair|ed25519/i.test(error.code || '')) {
-      const detail = describeError(error);
-      fail(detail.code, '阿里云未能导入 p7-deploy。', detail.hint ||
-        '请核对当前区域是否接受 Ed25519，以及是否已有同名密钥对。');
-    }
-    throw error;
+    const detail = describeError(error);
+    fail(detail.code, `阿里云未能导入密钥对 ${key.name}。${detail.message}`, detail.hint ||
+      '请核对当前区域是否接受 Ed25519，以及是否已有同名密钥对。');
   }
 }
 
@@ -411,7 +434,11 @@ async function waitForSsh(ip, id) {
 function planLines(plan) {
   return [
     `阿里云账号 ${plan.accountId} / ${plan.region} / ${plan.zone}`,
-    ...plan.resources.map(item => `${item.id ? '复用' : plan.reused ? '未登记' : '新建'} ${item.description}${item.id ? '（' + item.id + '）' : ''}`),
+    ...plan.resources.map(item => {
+      if (item.change) return item.description;
+      if (item.id) return `复用 ${item.description}（${item.id}）`;
+      return `${plan.reused ? '未登记' : '新建'} ${item.description}`;
+    }),
     `规格 ${plan.instanceType}${plan.cpu && plan.memoryGiB ? '（' + plan.cpu + ' vCPU / ' + plan.memoryGiB + ' GiB）' : ''}，镜像 ${plan.image}`,
     `公网带宽 ${plan.bandwidth} Mbps（${plan.charge}）`,
     plan.impact,
@@ -438,7 +465,8 @@ export async function run({ flags }) {
     }
     const existing = flags.name === undefined ? undefined : instance;
     const found = {};
-    let localExists, ports, image, type, localPublicKey;
+    const localKeyChange = existing ? undefined : await prepareLocalKey();
+    let ports, image, type;
     let zone = existing?.zoneId || settings.zone;
     if (!zone) {
       const picked = await chooseZone(ecs, settings.spec);
@@ -447,9 +475,7 @@ export async function run({ flags }) {
     }
     const queries = networkQueries(ecs, vpc, zone);
     if (!existing) {
-      [found.vpc, found.key, localExists] = await Promise.all([queries.vpc(), findKey(ecs), keyExists()]);
-      await checkKey(found.key, localExists);
-      if (localExists) localPublicKey = (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
+      [found.vpc, found.key] = await Promise.all([queries.vpc(), resolveKey(ecs)]);
       if (found.vpc) {
         [found.vswitch, found.group] = await Promise.all([
           queries.vswitch(found.vpc.vpcId), queries.group(found.vpc.vpcId)
@@ -479,11 +505,17 @@ export async function run({ flags }) {
       price: existing ? { amount: 0, currency: 'CNY', unit: 'hour' } : await quote(ecs, priceParams)
     };
     if (!existing) {
+      if (localKeyChange) plan.resources.push(localKeyChange);
+      const key = found.key;
       plan.resources.push(
         { description: 'VPC p7-default ' + (found.vpc?.cidrBlock || '192.168.0.0/16'), id: found.vpc?.vpcId },
         { description: `交换机 p7-default-${zone} ${found.vswitch?.cidrBlock || '192.168.0.0/24'}`, id: found.vswitch?.vSwitchId },
         { description: `安全组 p7-default${ports.length ? '，新增公网 TCP 放行 ' + ports.join('/') : ''}`, id: found.group?.securityGroupId },
-        { description: `密钥对 p7-deploy${localExists ? '' : '，生成本地 SSH 密钥'}`, id: found.key?.keyPairName, fingerprint: found.key?.keyPairFingerPrint, localKeyHash: localPublicKey ? createHash('sha256').update(localPublicKey).digest('hex') : undefined }
+        {
+          description: key.imported ? '密钥对' : `将导入为本机专用密钥对 ${key.name}`,
+          change: key.imported ? undefined : '导入',
+          id: key.imported ? key.name : undefined, fingerprint: key.fingerprint, localKeyHash: key.localKeyHash
+        }
       );
     } else {
       plan.resources.push(
@@ -495,7 +527,18 @@ export async function run({ flags }) {
     }
     plan.resources.push({ description: '实例 ' + settings.name, id: existing?.instanceId });
     const command = `p7deploy host new --region ${settings.region}${settings.zone ? ` --zone ${settings.zone}` : ''} --name ${settings.name} --spec ${settings.spec}`;
-    if (!approveHostPlan(plan, flags, command, planLines(plan))) {
+    let approvalFlags = flags;
+    if (!existing && !localKeyChange && flags['approve-plan']) {
+      // 首次计划已完成本地密钥准备，确认时只允许这一条资源显示发生变化。
+      for (const action of ['新建', '恢复公钥']) {
+        const previous = { ...plan, resources: [localKeyResource(action), ...plan.resources] };
+        if (flags['approve-plan'] === hostPlanToken(previous)) {
+          approvalFlags = { ...flags, 'approve-plan': hostPlanToken(plan) };
+          break;
+        }
+      }
+    }
+    if (!approveHostPlan(plan, approvalFlags, command, planLines(plan))) {
       // 只输出计划：需要用户确认后带令牌重跑。
       process.exitCode = 2;
       return;
@@ -503,10 +546,10 @@ export async function run({ flags }) {
 
     let result = existing && { id: existing.instanceId, reused: true };
     if (!result) {
+      await ensureKey(ecs, found.key);
       const network = await ensureNetwork(ecs, vpc, zone, found, ports);
-      await ensureKey(ecs, found.key, localExists, localPublicKey);
       result = await launch(ecs, {
-        ...priceParams, ...network, ...BILLING, instanceName: settings.name, keyPairName: KEY_NAME,
+        ...priceParams, ...network, ...BILLING, instanceName: settings.name, keyPairName: found.key.name,
         amount: 1, deletionProtection: true, userData: HOST_USER_DATA
       });
     }
@@ -558,7 +601,7 @@ PYCODE
 // availableNetwork 用 DescribeVpcs 和 DescribeVSwitches 按 ID 查就绪状态。
 // ensureNetwork 用 CreateVpc、CreateVSwitch、CreateSecurityGroup、AuthorizeSecurityGroup。
 // missingPorts 用 DescribeSecurityGroupAttribute 查已有入方向规则。
-// findKey 用 DescribeKeyPairs；ensureKey 用 ImportKeyPair。
+// resolveKey 用 DescribeKeyPairs；ensureKey 用 ImportKeyPair。
 // findInstance 和 ready 用 DescribeInstances 查重和验收；launch 用 RunInstances。
 // 账号、区域库存、镜像与报价、密钥格式和指纹、云资源创建及复用、超时对账、
 // 公网 IP 分配和 TCP 22 连通都需要在具备凭据与相应权限的环境中验证。
