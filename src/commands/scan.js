@@ -11,6 +11,27 @@ async function safe(fn, label, errors) {
   }
 }
 
+const MAX_PAGES = 50;
+
+async function listPages(client, pkg, name, params, pageSize, select, label, resource, errors) {
+  const method = name[0].toLowerCase() + name.slice(1);
+  const items = [];
+  for (let pageNumber = 1; pageNumber <= MAX_PAGES; pageNumber += 1) {
+    try {
+      const { body } = await client[method](buildRequest(pkg, name, { ...params, pageNumber, pageSize }));
+      const rows = select(body) ?? [];
+      items.push(...rows);
+      if (rows.length < pageSize || (body.totalCount != null && items.length >= body.totalCount)) return items;
+    } catch (error) {
+      const detail = describeError(error);
+      errors.push({ label, ...detail, message: `${resource} 列表不完整：第 ${pageNumber} 页失败（${detail.message}）` });
+      return items;
+    }
+  }
+  errors.push({ label, code: 'PageLimitReached', message: `${resource} 列表不完整：已达到 ${MAX_PAGES} 页上限`, hint: null });
+  return items;
+}
+
 function lines(title) {
   return [`\n${title}`];
 }
@@ -22,44 +43,26 @@ export async function run({ flags }) {
   const { ecs, vpc, dns } = createClients(credentials, region);
   const errors = [];
 
-  const domains = await safe(
-    () => dns.describeDomains(buildRequest(dnsPkg, 'DescribeDomains', { PageSize: 100 })),
-    'dns DescribeDomains',
-    errors
-  );
-  const instances = await safe(
-    () => ecs.describeInstances(buildRequest(ecsPkg, 'DescribeInstances', { regionId: region, pageSize: 100 })),
-    'ecs DescribeInstances',
-    errors
-  );
-  const vpcs = await safe(
-    () => vpc.describeVpcs(buildRequest(vpcPkg, 'DescribeVpcs', { regionId: region, pageSize: 50 })),
-    'vpc DescribeVpcs',
-    errors
-  );
-  const vswitches = await safe(
-    () => vpc.describeVSwitches(buildRequest(vpcPkg, 'DescribeVSwitches', { regionId: region, pageSize: 50 })),
-    'vpc DescribeVSwitches',
-    errors
-  );
-  const groups = await safe(
-    () => ecs.describeSecurityGroups(buildRequest(ecsPkg, 'DescribeSecurityGroups', { regionId: region, pageSize: 50 })),
-    'ecs DescribeSecurityGroups',
-    errors
-  );
-  const keyPairs = await safe(
-    () => ecs.describeKeyPairs(buildRequest(ecsPkg, 'DescribeKeyPairs', { regionId: region, pageSize: 50 })),
-    'ecs DescribeKeyPairs',
-    errors
-  );
+  const domains = await listPages(dns, dnsPkg, 'DescribeDomains', {}, 100,
+    body => body.domains?.domain, 'dns DescribeDomains', '域名', errors);
+  const instances = await listPages(ecs, ecsPkg, 'DescribeInstances', { regionId: region }, 100,
+    body => body.instances?.instance, 'ecs DescribeInstances', '主机', errors);
+  const vpcs = await listPages(vpc, vpcPkg, 'DescribeVpcs', { regionId: region }, 50,
+    body => body.vpcs?.vpc, 'vpc DescribeVpcs', 'VPC', errors);
+  const vswitches = await listPages(vpc, vpcPkg, 'DescribeVSwitches', { regionId: region }, 50,
+    body => body.vSwitches?.vSwitch, 'vpc DescribeVSwitches', '交换机', errors);
+  const groups = await listPages(ecs, ecsPkg, 'DescribeSecurityGroups', { regionId: region }, 50,
+    body => body.securityGroups?.securityGroup, 'ecs DescribeSecurityGroups', '安全组', errors);
+  const keyPairs = await listPages(ecs, ecsPkg, 'DescribeKeyPairs', { regionId: region }, 50,
+    body => body.keyPairs?.keyPair, 'ecs DescribeKeyPairs', '密钥对', errors);
 
-  const domainList = (domains?.body?.domains?.domain || []).map(item => ({
+  const domainList = domains.map(item => ({
     name: item.domainName,
     id: item.domainId,
     records: item.recordCount
   }));
 
-  const instanceList = (instances?.body?.instances?.instance || []).map(item => ({
+  const instanceList = instances.map(item => ({
     id: item.instanceId,
     name: item.instanceName,
     type: item.instanceType,
@@ -69,13 +72,13 @@ export async function run({ flags }) {
     securityGroups: item.securityGroupIds?.securityGroupId || []
   }));
 
-  const vpcList = (vpcs?.body?.vpcs?.vpc || []).map(item => ({
+  const vpcList = vpcs.map(item => ({
     id: item.vpcId,
     name: item.vpcName,
     cidr: item.cidrBlock
   }));
 
-  const vswitchList = (vswitches?.body?.vSwitches?.vSwitch || []).map(item => ({
+  const vswitchList = vswitches.map(item => ({
     id: item.vSwitchId,
     name: item.vSwitchName,
     zone: item.zoneId,
@@ -84,7 +87,7 @@ export async function run({ flags }) {
   }));
 
   const groupList = [];
-  for (const item of groups?.body?.securityGroups?.securityGroup || []) {
+  for (const item of groups) {
     const detail = await safe(
       () => ecs.describeSecurityGroupAttribute(
         buildRequest(ecsPkg, 'DescribeSecurityGroupAttribute', {
@@ -107,7 +110,7 @@ export async function run({ flags }) {
     });
   }
 
-  const keyList = (keyPairs?.body?.keyPairs?.keyPair || []).map(item => ({
+  const keyList = keyPairs.map(item => ({
     name: item.keyPairName,
     fingerprint: item.keyPairFingerPrint
   }));
@@ -183,7 +186,7 @@ export async function run({ flags }) {
   if (errors.length) {
     out.push('', '部分接口失败：');
     for (const item of errors) {
-      out.push(`  ${item.label}  ${item.code}${item.hint ? ` — ${item.hint}` : ''}`);
+      out.push(`  ${item.label}  ${item.code} ${item.message}${item.hint ? ` — ${item.hint}` : ''}`);
     }
   }
 

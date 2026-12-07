@@ -48,17 +48,17 @@
 
 ## 规模档位
 
-| 档位 | 用途 | 参考规格 |
+| 档位 | 用途 | 目标规格 |
 |---|---|---|
-| `small` | 纯静态前端 | 2C2G，`ecs.u2a-c1m1.large` |
-| `medium` | 常规（含轻后端） | 2C4G，`ecs.c9a.large` |
-| `large` | 数据量稍大或并发较高 | 2C8G，`ecs.u2a-c1m4.large` |
+| `small` | 纯静态前端 | 2 核 2 GiB |
+| `medium` | 常规（含轻后端） | 2 核 4 GiB |
+| `large` | 数据量稍大或并发较高 | 2 核 8 GiB |
 
-默认 `medium`。依次在 u2a、c9a、c8a、c7a、c6a 中匹配目标核数和内存，未匹配时从有库存的非突发型 x86 规格中选择 CPU 和内存最接近的规格。
-可用区有库存差异，`host new` 会遍历可用区挑有货的。
+默认 `small`，实际规格以计划为准。依次在 u2a、c9a、c8a、c7a、c6a 中匹配目标核数和内存，未匹配时从有库存的非突发型 x86 规格中选择 CPU 和内存最接近的规格。
+地域默认 `cn-shanghai`。用 `--zone` 指定可用区时，在该区查询库存。新建实例且未指定可用区时，`host new` 按规格接近程度和规格族优先级比较各区库存，找到完全匹配的 u2a 规格即可结束查询。
 
 ## 计费与带宽
 
-实例统一按量付费：`InstanceChargeType=PostPaid` + `InternetChargeType=PayByTraffic`。
+新实例和系统盘按量付费，实例使用 `InstanceChargeType=PostPaid`。系统盘为 40 GiB 的 `cloud_essd`。
 
-公网出带宽峰值为 100 Mbps，公网出流量按实际用量计费。
+公网使用 `InternetChargeType=PayByTraffic`，出带宽峰值为 100 Mbps，公网出流量按实际用量计费。
