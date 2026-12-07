@@ -1,3 +1,6 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { runScript } from '../ssh.js';
 import { approveHostPlan, hostPlanToken } from '../host-plan.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCredentials, requireCredentials } from '../credentials.js';
@@ -35,9 +38,8 @@ function list(hosts, json) {
 function ownedHost(hosts, target) {
   const matches = Object.values(hosts).filter(host => host.name === target || host.instanceId === target);
   const [host] = matches;
-  if (matches.length !== 1 || host.createdBy !== true) {
-    refuse('只能删除本工具创建且能在清单中唯一确认的主机。用户自己的主机请在阿里云控制台操作。');
-  }
+  if (matches.length !== 1) refuse('本地清单中无法唯一确认这台主机，请先确认归属。');
+  if (host.createdBy !== true) refuse('这台主机不是本工具创建的，请在阿里云控制台处理');
   if (!Array.isArray(host.projects)) refuse('清单里的项目记录无效，请先核对主机上的项目。');
   return host;
 }
@@ -57,17 +59,108 @@ async function waitForInstance(describe, matches, seconds) {
   for (;;) {
     const remaining = deadline - performance.now();
     if (remaining < 2) break;
-    if (matches(await describe(remaining))) return;
+    const instance = await describe(remaining);
+    if (performance.now() >= deadline) break;
+    if (matches(instance)) return;
     await delay(Math.min(2000, Math.max(0, deadline - performance.now())));
   }
   throw Object.assign(new Error('等待实例状态超时。'), { code: 'InstanceTimeout' });
 }
 
-function makePlan(host, account, instance, release) {
+const remoteCheck = `python3 - <<'PYTHON'
+import json
+import os
+import subprocess
+
+def entries(path, accept):
+    try:
+        with os.scandir(path) as directory:
+            return sorted(item.name for item in directory if accept(item))
+    except FileNotFoundError:
+        return []
+
+try:
+    with open('/srv/.p7deploy/host.json') as source:
+        metadata = json.load(source)
+    created = isinstance(metadata, dict) and metadata.get('created_by') is True
+except FileNotFoundError:
+    created = False
+
+try:
+    names = subprocess.check_output(['docker', 'ps', '--format', '{{.Names}}'], text=True)
+except (FileNotFoundError, subprocess.CalledProcessError):
+    # 主机还没初始化 Docker，视为没有运行中的容器。
+    names = ''
+result = dict(
+    createdBy=created,
+    containers=sorted(name for name in names.splitlines() if name and name != 'p7-caddy'),
+    applications=entries('/srv', lambda item: item.name != '.p7deploy' and item.is_dir()),
+    sites=entries('/etc/caddy/sites', lambda item: not item.is_dir(follow_symlinks=False)),
+)
+print('HOST_CHECK=' + json.dumps(result))
+PYTHON`;
+
+const unverifiedServices = '未确认主机上是否有运行中的服务';
+
+async function checkRemote(ip, force, release) {
+  let fields;
+  try {
+    if (ip) {
+      fields = await runScript({ host: ip, user: 'root', key: join(homedir(), '.ssh', 'p7deploy_ed25519') }, remoteCheck);
+    }
+  } catch (error) {
+    if (error.remoteCode !== 255) {
+      refuse('远端检查失败，无法确认主机上是否还有运行中的服务。请核对 Docker 与主机清单。');
+    }
+  }
+  if (!fields) {
+    if (!force) refuse('SSH 无法连接，无法确认主机上是否还有运行中的服务。可用 --force 重新生成计划。');
+    return { reachable: false, counts: { containers: null, applications: null, sites: null }, risk: unverifiedServices };
+  }
+
+  const result = JSON.parse(fields.get('HOST_CHECK') ?? 'null');
+  if (!result) refuse('远端检查没有返回有效结果，无法确认主机上是否还有运行中的服务。');
+  const { containers, applications, sites, createdBy } = result;
+  const counts = { containers: containers.length, applications: applications.length, sites: sites.length };
+  const check = { reachable: true, counts, containers, applications, sites, createdBy };
+  if (Object.values(counts).some(count => count > 0)) {
+    refuse(remoteLines(check).join('；') + '。请先对每个应用执行 down 或 rm --purge。');
+  }
+  if (release && createdBy !== true) {
+    refuse('远端主机清单缺少有效的 created_by: true，请在阿里云控制台核对并处理。');
+  }
+  return check;
+}
+
+function remoteLines({ counts, containers, applications, sites, risk }) {
+  return [
+    ...[
+      ['运行中的容器', counts.containers, containers],
+      ['/srv/ 应用目录', counts.applications, applications],
+      ['/etc/caddy/sites/ 站点文件', counts.sites, sites]
+    ].map(([label, count, names]) => `${label}：${count ?? '未知'}${names?.length ? '（' + names.map(name => JSON.stringify(name)).join('、') + '）' : ''}`),
+    ...(risk ? [risk] : [])
+  ];
+}
+
+async function deleteInstance(ecs, params) {
+  const backoff = [5000, 10000, 15000];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await ecs('DeleteInstance', { ...params, force: false });
+      return;
+    } catch (error) {
+      if (!/^IncorrectInstanceStatus(?:$|[.])/.test(error.code) || attempt >= backoff.length) throw error;
+      await delay(backoff[attempt]);
+    }
+  }
+}
+
+function makePlan(host, account, instance, release, remote, ip) {
   return {
     mode: 'plan', command: 'host rm', projects: host.projects,
     retainDisks: release ? '按磁盘的随实例释放设置处理' : '保留', accountId: account, region: host.region, instanceId: host.instanceId,
-    name: instance.instanceName, status: instance.status, action: release ? 'released' : 'stopped',
+    name: instance.instanceName || host.name, creation: '本工具创建', ip, remote, status: instance.status, action: release ? 'released' : 'stopped',
     impact: release
       ? '停止并释放实例，服务中断。随实例释放的系统盘及数据不可恢复。'
       : '只是关机，服务中断，磁盘和数据保留，仍会计费。',
@@ -82,6 +175,8 @@ function planLines(plan) {
   return [
     `阿里云账号 ${plan.accountId} / ${plan.region}`,
     `${action} ${plan.name}（${plan.instanceId}），当前状态 ${plan.status}`,
+    `创建方式：${plan.creation}`,
+    ...remoteLines(plan.remote),
     `登记项目：${plan.projects.map(project => project?.app ?? project?.name ?? project).join('、') || '无'}`,
     `磁盘：${plan.retainDisks}`,
     plan.impact, plan.estimatedCostChange,
@@ -95,6 +190,7 @@ async function removeHost(target, flags, progress) {
   const { ecs: client } = createClients(credentials, host.region);
   const ecs = caller(client, ecsPkg, host.region);
   const params = { instanceId: host.instanceId };
+  progress.instanceId = host.instanceId;
   const release = flags.released === true;
   const describe = async remaining => {
     const instance = await describeInstance(ecs, host.instanceId, remaining);
@@ -113,8 +209,11 @@ async function removeHost(target, flags, progress) {
     refuse('无法确认实例的区域和状态，请在阿里云控制台核对。');
   }
 
-  const plan = makePlan(host, account, instance, release);
-  const command = `p7deploy host rm ${host.instanceId} ${release ? '--released' : '--stopped'}`;
+  progress.step = '检查远端服务';
+  const ip = instance.publicIpAddress?.ipAddress?.[0] ?? instance.eipAddress?.ipAddress;
+  const remote = await checkRemote(ip, flags.force === true, release);
+  const plan = makePlan(host, account, instance, release, remote, ip);
+  const command = `p7deploy host rm ${host.instanceId} ${release ? '--released' : '--stopped'}${flags.force ? ' --force' : ''}`;
   if (!approveHostPlan(plan, flags, command, planLines(plan))) {
       // 只输出计划：需要用户确认后带令牌重跑。
       process.exitCode = 2;
@@ -130,12 +229,15 @@ async function removeHost(target, flags, progress) {
 
       progress.step = '重新核对实例（DescribeInstances）';
       const latest = await describe();
-      if (!latest || latest.regionId !== host.region || hostPlanToken(makePlan(host, account, latest, release)) !== hostPlanToken(plan)) {
-        refuse('实例状态或名称已变化，请重新生成计划。');
+      const latestIp = latest?.publicIpAddress?.ipAddress?.[0] ?? latest?.eipAddress?.ipAddress;
+      if (!latest || latest.regionId !== host.region ||
+          hostPlanToken(makePlan(host, account, latest, release, remote, latestIp)) !== hostPlanToken(plan)) {
+        refuse('实例状态、名称或公网 IP 已变化，请重新生成计划。');
       }
-      if (release) {
-        progress.step = '关闭删除保护（ModifyInstanceAttribute）';
-        await ecs('ModifyInstanceAttribute', { ...params, deletionProtection: false });
+      progress.step = '重新检查远端服务';
+      const latestRemote = await checkRemote(latestIp, flags.force === true, release);
+      if (hostPlanToken(makePlan(host, account, latest, release, latestRemote, latestIp)) !== hostPlanToken(plan)) {
+        refuse('远端检查结果已变化，请重新生成计划。');
       }
       if (latest.status !== 'Stopped') {
         if (latest.status !== 'Stopping') {
@@ -143,11 +245,13 @@ async function removeHost(target, flags, progress) {
           await ecs('StopInstance', { ...params, forceStop: false, stoppedMode: 'KeepCharging' });
         }
         progress.step = '等待关机（DescribeInstances）';
-        await waitForInstance(describe, item => item?.status === 'Stopped', 120);
+        await waitForInstance(describe, item => item?.status === 'Stopped', 90);
       }
       if (release) {
+        progress.step = '关闭删除保护（ModifyInstanceAttribute）';
+        await ecs('ModifyInstanceAttribute', { ...params, deletionProtection: false });
         progress.step = '释放实例（DeleteInstance）';
-        await ecs('DeleteInstance', { ...params, force: false });
+        await deleteInstance(ecs, params);
         progress.step = '等待释放（DescribeInstances）';
         await waitForInstance(describe, item => !item, 180);
       }
@@ -155,7 +259,7 @@ async function removeHost(target, flags, progress) {
       delete hosts[host.name];
     });
   } catch (error) {
-    if (!error.exitCode && progress.step !== '锁定本地主机清单') {
+    if (!error.exitCode && error.code !== 'InstanceTimeout' && progress.step !== '锁定本地主机清单') {
       try {
         await describe();
       } catch {
@@ -173,7 +277,7 @@ export async function run({ flags, positional: [action, target, ...rest] }) {
   const progress = { step: '检查参数和清单', status: '未查询' };
   try {
     const supported = action === 'ls' ? ['json', 'provider']
-      : ['json', 'provider', 'yes', 'stopped', 'released', 'approve-plan'];
+      : ['json', 'provider', 'yes', 'stopped', 'released', 'force', 'approve-plan'];
     if (Object.keys(flags).some(key => !supported.includes(key))) refuse('有不支持的选项。');
     if (action === 'ls') {
       if (target !== undefined) refuse('用法：p7deploy host ls [--json]');
@@ -182,19 +286,19 @@ export async function run({ flags, positional: [action, target, ...rest] }) {
     }
 
     if (!target || rest.length || (flags.stopped && flags.released)) {
-      refuse('用法：p7deploy host rm <name|id> [--stopped | --released] [--yes] [--approve-plan <token>] [--json]');
+      refuse('用法：p7deploy host rm <name|id> [--stopped | --released] [--force] [--yes] [--approve-plan <token>] [--json]');
     }
     await removeHost(target, flags, progress);
   } catch (error) {
     const { code, hint } = describeError(error);
-    const message = error.exitCode ? error.message : hint || (code === 'EEXIST'
+    const message = error.exitCode ? error.message : hint || (code === 'InstanceTimeout' ? error.message : code === 'EEXIST'
       ? '主机清单已锁定，请核对是否有其他主机操作正在进行。'
       : '操作失败，请核对本地清单或阿里云控制台。');
     const detail = { code, message, ...progress };
     console.error(flags.json ? JSON.stringify({ error: detail })
       : (error.exitCode
         ? message
-        : `${progress.step}失败（${code}）。${message} 实例状态：${progress.status}。`));
+        : `${progress.step}失败（${code}）。${message} 实例 ${progress.instanceId ?? '未知'}，当前状态：${progress.status}。`));
     process.exitCode = error.exitCode || (progress.step === '更新本地主机清单' ? 4 : 3);
   }
 }

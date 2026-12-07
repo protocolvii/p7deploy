@@ -37,7 +37,7 @@ const PARAMS = {
   scan: ['--region <id>', '--json'],
   'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--approve-plan <token>', '--yes', '--json'],
   'host ls': ['--json'],
-  'host rm': ['<name|id>', '--stopped', '--released', '--yes', '--approve-plan <token>', '--json'],
+  'host rm': ['<name|id>', '--stopped', '--released', '--force', '--yes', '--approve-plan <token>', '--json'],
   bootstrap: ['--host <ip>', '--mirror <url 或 prefix:url>', '--json'],
   deploy: ['--host <ip>', '--image <ref> | --build', '--dockerfile <path>', '--context <dir>', '--tag <tag>', '--env <name>', '--build-timeout <seconds>', '--app <name>', '--domain <fqdn>', '--base-domain <zone>',
     '--no-dns', '--approve-plan <token>', '--forget-candidate', '--force', '--json'],

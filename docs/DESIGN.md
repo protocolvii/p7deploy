@@ -18,7 +18,7 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 花钱、停服或删除资源的操作需先查看计划，再传入 `--approve-plan <token>`。计划标明账号、资源、影响及预计费用。执行时重新查明当前计划并校验令牌。无需这些确认的步骤自动执行。`host new` 和 `host rm` 中的 `--yes` 只生成计划，即使同时传入令牌也一样。
 
-`host rm` 默认普通停机，保留磁盘且继续计费。`--released` 停机并释放实例，磁盘按各自的随实例释放设置处理。两种操作完成后都会移除本地主机登记。存在登记项目时须先逐个撤下或清除项目。
+`host rm` 默认普通停机，保留磁盘且继续计费。`--released` 停机并释放实例，磁盘按各自的随实例释放设置处理。两种操作完成后都会移除本地主机登记。停机和释放前通过 SSH 检查运行中的容器（排除 `p7-caddy`）、`/srv/` 应用目录及 Caddy 站点文件。存在远端项目痕迹或本地登记项目时须先逐个撤下或清除项目。SSH 无法连接时，仅在计划明确列出风险且通过 `--force` 批准时继续。关机最多等待 90 秒确认状态为 `Stopped`。释放遇到实例状态类错误时退避重试，并在确认实例查不到后更新清单。
 
 ## 目录与归属
 
@@ -35,7 +35,7 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `/srv/<app>/releases/current` | 已提交的当前版本指针 |
 | `/etc/caddy/sites/<app>.caddy` | Caddy 站点配置 |
 
-本地安装标识写在 `~/.p7deploy/owner.json`。应用已有不同归属时，`deploy` 默认中止，`--force` 可显式接管。主机删除只处理本地清单登记为本工具创建的实例。DNS 只删除登记了 `created: true` 且重新核对匹配的记录，复用的解析保留。远端镜像清理以发布清单为归属依据，并检查镜像是否仍被引用。
+本地安装标识写在 `~/.p7deploy/owner.json`。应用已有不同归属时，`deploy` 默认中止，`--force` 可显式接管。主机操作要求本地清单的 `createdBy` 为 `true`。释放还核对 `/srv/.p7deploy/host.json` 的 `created_by` 为 `true`。新建主机通过 cloud-init 写入远端归属清单。SSH 无法连接时，`--force` 允许以本地归属继续执行。DNS 只删除登记了 `created: true` 且重新核对匹配的记录，复用的解析保留。远端镜像清理以发布清单为归属依据，并检查镜像是否仍被引用。
 
 ## 发布与恢复
 
@@ -59,7 +59,7 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `scan` | `--region <id>` |
 | `host new` | `--region <id>`、`--zone <id>`、`--name <name>`、`--spec small\|medium\|large`、`--approve-plan <token>`、`--yes` |
 | `host ls` | 通用参数 |
-| `host rm <name\|id>` | `--stopped`、`--released`、`--approve-plan <token>`、`--yes` |
+| `host rm <name\|id>` | `--stopped`、`--released`、`--force`、`--approve-plan <token>`、`--yes` |
 | `bootstrap` | `--host <ip>`、`--mirror <url 或 prefix:url>` |
 | `deploy` | `--host <ip>`、`--image <ref>` 或 `--build`、`--dockerfile <path>`、`--context <dir>`、`--tag <tag>`、`--env <name>`、`--build-timeout <seconds>`、`--app <name>`、`--domain <fqdn>`、`--base-domain <zone>`、`--no-dns`、`--approve-plan <token>`、`--forget-candidate`、`--force` |
 | `status`、`start` | `--host <ip>`、`--app <name>` |

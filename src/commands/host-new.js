@@ -352,6 +352,14 @@ async function ensureNetwork(ecs, vpc, zone, found, ports) {
   return { vSwitchId, securityGroupId };
 }
 
+// 仅新建实例写入远端归属清单，复用实例保留原有归属。
+const HOST_USER_DATA = Buffer.from(`#cloud-config
+write_files:
+  - path: /srv/.p7deploy/host.json
+    permissions: '0600'
+    content: '{"marker":"p7deploy","created_by":true,"projects":[]}'
+`).toString('base64');
+
 async function launch(ecs, params) {
   if (await findInstance(ecs, params.instanceName)) {
     fail('InstanceChanged', '同名实例已出现。', '请重新查看计划。');
@@ -498,7 +506,7 @@ export async function run({ flags }) {
       await ensureKey(ecs, found.key, localExists, localPublicKey);
       result = await launch(ecs, {
         ...priceParams, ...network, ...BILLING, instanceName: settings.name, keyPairName: KEY_NAME,
-        amount: 1, deletionProtection: true
+        amount: 1, deletionProtection: true, userData: HOST_USER_DATA
       });
     }
     const ip = await ready(ecs, result.id);
