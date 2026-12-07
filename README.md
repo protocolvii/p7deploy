@@ -4,7 +4,7 @@ p7deploy 是面向支持 Agent Skills 的客户端的阿里云发布技能。装
 
 ## 安装
 
-使用 Node.js 22.20 或更高版本。在要发布的项目目录运行以下命令，并在技能安装提示中选择你使用的客户端。
+本项目 CLI 支持 Node.js 20 或更高版本。使用 `npx skills add` 安装技能时，需要 Node.js 22.20 或更高版本。在要发布的项目目录运行以下命令，并在技能安装提示中选择你使用的客户端。
 
 ```bash
 npx skills add https://github.com/protocolvii/p7deploy --skill p7deploy

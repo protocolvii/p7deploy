@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { access, mkdir, readFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -38,8 +38,12 @@ function fail(code, message, hint, exitCode = 2) {
   throw Object.assign(new Error(message), { code, hint, exitCode });
 }
 
+function newInstanceName() {
+  return 'p7-' + randomBytes(3).toString('hex');
+}
+
 function options(flags) {
-  const { region = 'cn-shanghai', zone, name = 'p7-test-web', spec = 'medium' } = flags;
+  const { region = 'cn-shanghai', zone, name = newInstanceName(), spec = 'medium' } = flags;
   if ((flags.plan !== undefined && flags.plan !== true) ||
       (flags.yes !== undefined && flags.yes !== true) || (flags.plan && flags.yes)) {
     fail('InvalidOptions', '确认选项不正确。', '请单独使用 --plan 或 --yes，选项后无需填写值。');
@@ -417,7 +421,13 @@ export async function run({ flags }) {
     const clients = createClients(credentials, settings.region);
     const ecs = caller(clients.ecs, ecsPkg, settings.region);
     const vpc = caller(clients.vpc, vpcPkg, settings.region);
-    const [account, existing] = await Promise.all([accountId(credentials), findInstance(ecs, settings.name)]);
+    const [account, instance] = await Promise.all([accountId(credentials), findInstance(ecs, settings.name)]);
+    if (flags.name === undefined && instance) {
+      do {
+        settings.name = newInstanceName();
+      } while (await findInstance(ecs, settings.name));
+    }
+    const existing = flags.name === undefined ? undefined : instance;
     const found = {};
     let localExists, ports, image, type, localPublicKey;
     let zone = existing?.zoneId || settings.zone;
@@ -450,7 +460,7 @@ export async function run({ flags }) {
       internetMaxBandwidthOut: settings.bandwidth, systemDisk: DISK
     };
     const plan = {
-      mode: 'plan', command: 'host new', spec: settings.spec, systemDisk: existing ? undefined : DISK, accountId: account, region: settings.region, zone, instanceType,
+      mode: 'plan', command: 'host new', instanceName: settings.name, spec: settings.spec, systemDisk: existing ? undefined : DISK, accountId: account, region: settings.region, zone, instanceType,
       cpu: type?.cpuCoreCount ?? existing?.cpu, memoryGiB: type?.memorySize ?? (existing?.memory ? existing.memory / 1024 : undefined),
       image: image ? `${image.imageName}（${imageId}）` : imageId,
       bandwidth, reused: Boolean(existing),
