@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { candidateCheck, candidateHint, containerProbe, deepRouteOption, probeHttps, resolveDoh, sameIP } from './deploy.js';
+import { candidateCheck, candidateHint, containerProbe, deepRouteOption, poll, probeHttps, resolveDoh, sameIP } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
 import { readHosts, updateHosts } from '../hosts.js';
 import { local } from '../image.js';
@@ -543,7 +543,11 @@ fingerprint=$({
         const addresses = await resolveDoh(domain, type).catch(() =>
           type === 'AAAA' ? resolver.resolve6(domain) : resolver.resolve4(domain));
         if (!addresses.some(address => sameIP(address, target.host))) fail('DNS 未解析到目标 IP');
-        const check = await probeHttps(domain, target.host, 10_000);
+        let check = {};
+        await poll(60, async remaining => {
+          check = await probeHttps(domain, target.host, Math.min(10_000, remaining));
+          return check.ok || check.terminal;
+        });
         if (!check.ok) fail(check.error || `HTTPS 状态码 ${check.code || '无响应'}`);
       } catch (error) {
         fail(`已回退到版本 ${to}，但公网检查未通过（${error.message}）`);

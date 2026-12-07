@@ -42,11 +42,17 @@ function lockError() {
   return new Error(`另一个进程正在写主机清单，或上次异常退出留下了锁。确认没有写入进程后，若目录内有残留文件请先移除，再执行 rmdir -- ${quoted}`);
 }
 
-async function staleLock() {
+async function staleLock(mtimeMs) {
+  let metadata;
   try {
-    const { pid, startedAt, host } = JSON.parse(await readFile(lockFile, 'utf8'));
-    if (host !== hostname() || !Number.isSafeInteger(pid) || pid <= 0 ||
-        typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return false;
+    metadata = JSON.parse(await readFile(lockFile, 'utf8'));
+  } catch {
+    return Date.now() - mtimeMs >= 60_000;
+  }
+  const { pid, startedAt, host } = metadata ?? {};
+  if (host !== hostname() || !Number.isSafeInteger(pid) || pid <= 0 ||
+      typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return false;
+  try {
     process.kill(pid, 0);
   } catch (error) {
     return error.code === 'ESRCH';
@@ -59,12 +65,16 @@ async function acquireLock() {
     await mkdir(lock, { mode: 0o700 });
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
-    if (!await staleLock()) throw lockError();
+    // 创建 recovery 会更新锁目录的 mtime，两次检查均使用认领前的时间。
+    const lockStat = await stat(lock).catch(() => null);
+    if (!await staleLock(lockStat?.mtimeMs)) throw lockError();
     // 同一时刻只允许一个进程清理残留锁，认领后重查元数据。
     await mkdir(recovery, { mode: 0o700 }).catch(() => { throw lockError(); });
     try {
-      if (!await staleLock()) throw lockError();
-      await unlink(lockFile);
+      if (!await staleLock(lockStat?.mtimeMs)) throw lockError();
+      await unlink(lockFile).catch(unlinkError => {
+        if (unlinkError.code !== 'ENOENT') throw unlinkError;
+      });
     } finally {
       await rmdir(recovery);
     }

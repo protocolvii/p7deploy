@@ -272,7 +272,7 @@ ${domain} {
 }`;
 }
 
-async function poll(seconds, check) {
+export async function poll(seconds, check) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
     const result = await check(deadline - Date.now()).catch(() => null);
@@ -595,8 +595,8 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
       }
       const https = await poll(300, async remaining => {
         const check = await probeHttps(domain, host, Math.min(10_000, remaining));
-        if (check.code || !httpsCheck.code) httpsCheck = check;
-        return check.ok || check.terminal || (!check.error && /^5\d\d$/.test(check.code));
+        httpsCheck = check;
+        return check.ok || check.terminal;
       });
       result.checks.https = httpsCheck.code ?? null;
       if (https && httpsCheck.ok) progress('证书已签发');
@@ -632,8 +632,11 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     }
     if (!domain && !good(checks.get('IP_HTTP'))) failures.push(`直连检查未通过（${checks.get('IP_HTTP') || '无响应'}）`);
     if (failures.length) {
-      const https = String(result.checks.https ?? checks.get('IP_HTTP') ?? '');
-      const hint = https === '502'
+      // 502 提示只在最终结果仍是 502 时给：带域名时看 HTTPS 的最终
+      // 状态码，没有域名时看直连的 IP_HTTP。预热期内的 5xx 已经由
+      // 轮询等到预算耗尽，不会走到这里。
+      const finalCode = String((domain ? httpsCheck.code : checks.get('IP_HTTP')) ?? '');
+      const hint = finalCode === '502'
         ? '502 通常意味着应用只在 127.0.0.1 或非 8080 端口上监听，Caddy 从容器外连不上。请让镜像监听 0.0.0.0:8080。'
         : '';
       fail(`部署验收失败：${failures.join('；')}。${hint}`);

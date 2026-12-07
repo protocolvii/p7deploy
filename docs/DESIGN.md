@@ -71,3 +71,9 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `stop`、`down`、`rm --purge` | `--host <ip>`、`--app <name>`、`--approve-plan <token>` |
 | `prune --local` | `--apply`、`--approve-plan <token>` |
 | `prune --host <ip>` | `--app <name>`、`--apply`、`--approve-plan <token>`、`--keep <n>` |
+
+## 已知限制
+
+- 复用已有 `p7-caddy` 容器时只提示镜像来源未经校验。需要严格校验时，应删除该容器后重新运行 `bootstrap`。
+- SSH 首次连接使用 `accept-new`（TOFU），不预置主机指纹。
+- `deploy --build` 自检日志中的「15 秒」是读取 `docker logs` 的超时。自检的整体探测预算约为 75 秒（30 次 ×（2 秒超时 + 0.5 秒间隔））。
