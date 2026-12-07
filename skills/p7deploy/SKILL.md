@@ -76,12 +76,12 @@ p7deploy auth
 ### 上手示例
 
 - **「我就有个 `shop:prod-a1b2c3` 镜像，帮我上线。」** → 用 `docker image inspect --format '{{.Os}}/{{.Architecture}}' shop:prod-a1b2c3` 确认镜像存在且是 `linux/amd64`。用 `p7deploy scan` 查看账号里有哪些主机和域名，据此和用户确认用哪台主机、怎么选域名。缺凭据就停下来请用户本人执行 `p7deploy auth`。如果用户选新开主机，按下文的计划确认规则处理。
-- **「我已经有台 ECS，公网 IP 是 `203.0.113.10`，把 `shop:prod-a1b2c3` 放上去，域名用 `shop.example.com`。」** → 用 `p7deploy host ls` 核对已知主机。主机需要初始化时，用 `p7deploy bootstrap --host 203.0.113.10` 做接入检查和初始化。主机已就绪且域名可用时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain shop.example.com` 发起发布。
+- **「我已经有台 ECS，公网 IP 是 `203.0.113.10`，把 `shop:prod-a1b2c3` 放上去，域名用 `shop.example.com`。」** → 用 `p7deploy host ls` 核对已知主机。主机需要初始化时，用 `p7deploy bootstrap --host 203.0.113.10` 做接入检查。需要初始化变更时，按下文规则确认计划。主机已就绪且域名可用时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain shop.example.com` 发起发布。
 - **「上次部署的商城，版本不变，域名换成 `store.example.com`。」** → 从项目档案确认原主机、应用名和镜像引用。比如用 `p7deploy status --host 203.0.113.10 --app shop` 核对当前发布，确认本地镜像 ID 与当前版本一致。新域名符合下文规则时，用 `p7deploy deploy --host 203.0.113.10 --app shop --image shop:prod-a1b2c3 --domain store.example.com` 发起换域名。若 CLI 返回停服计划，等用户明确同意后再确认执行。
 
 ### 需要确认的动作
 
-花钱、停服或删除需要先确认计划，其余步骤自动执行。
+花钱、停服或删除需要先确认计划。`bootstrap` 的只读预检自动执行，初始化变更需要确认计划。
 **把计划里的账户、资源、影响和预估费用讲给用户，等他明确同意，再按命令提示的方式确认执行。** 不要自己批准。
 
 ### 主机规格
@@ -96,7 +96,7 @@ p7deploy auth
 3. 有域名时，DNS 解析包含目标 IP，证书已签发。公网 HTTPS 首页使用 GET，每跳核对目标 IP，允许最多 5 次同源 HTTPS 重定向，最终返回 2xx。无域名时，从目标机直连容器首页，要求返回 2xx 或 3xx。
 4. `releases/current` 已提交。
 
-`rollback` 核对容器运行状态、镜像和容器内路由，验收通过后更新 `releases/current`。
+`rollback` 核对容器运行状态、镜像和容器内路由，容器验收通过后更新 `releases/current`，有域名时随后验收公网 HTTPS。公网验收失败时保留已回退版本。
 
 ## 域名规则
 

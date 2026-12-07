@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import openapi from '@alicloud/openapi-client';
 import { approveHostPlan } from '../host-plan.js';
+import { runScript } from '../ssh.js';
 import { updateHosts } from '../hosts.js';
 import { loadCredentials, requireCredentials } from '../credentials.js';
 import { buildRequest, createClients, describeError, ecsPkg, vpcPkg } from '../providers/aliyun/client.js';
@@ -510,18 +511,30 @@ export async function run({ flags }) {
       });
     }
     const ip = await ready(ecs, result.id);
-    if (!result.reused) {
-      try {
-        await updateHosts(hosts => {
-          hosts[settings.name] = {
-            name: settings.name, instanceId: result.id, ip, region: settings.region, zone,
-            instanceType, accountId: account, createdBy: true, createdAt: new Date().toISOString(), projects: []
-          };
-        });
-      } catch {
-        fail('HostInventoryWriteFailed', `实例 ${result.id} 已运行，但主机清单写入失败。`,
-          '检查 ~/.p7deploy 的权限及 hosts.lock 是否在使用，并在控制台核对实例。', 4);
-      }
+    const createdBy = !result.reused || await runScript({ host: ip, user: 'root', key: KEY_FILE }, `
+python3 - <<'PYCODE'
+import json
+with open('/srv/.p7deploy/host.json') as file:
+    metadata = json.load(file)
+if isinstance(metadata, dict) and metadata.get('created_by') is True:
+    print('CREATED=yes')
+PYCODE
+`, 15_000).then(fields => fields.get('CREATED') === 'yes', () => false);
+    try {
+      await updateHosts(hosts => {
+        const previous = hosts[settings.name];
+        const same = previous?.instanceId === result.id && previous.region === settings.region &&
+          previous.accountId === account;
+        hosts[settings.name] = {
+          name: settings.name, instanceId: result.id, ip, region: settings.region, zone,
+          instanceType, accountId: account, createdBy,
+          createdAt: (same && previous.createdAt) || new Date().toISOString(),
+          projects: same ? previous.projects ?? [] : []
+        };
+      });
+    } catch (error) {
+      fail('HostInventoryWriteFailed', `实例 ${result.id}（${ip}）已可用，但本地主机清单登记失败。`,
+        `可重试 host new 同名补登记。${error.message}`, 4);
     }
     await waitForSsh(ip, result.id);
     process.stdout.write(flags.json

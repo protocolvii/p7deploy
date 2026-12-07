@@ -1,9 +1,10 @@
+import { Resolver } from 'node:dns/promises';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { candidateCheck, candidateHint, containerProbe, deepRouteOption } from './deploy.js';
+import { candidateCheck, candidateHint, containerProbe, deepRouteOption, probeHttps, resolveDoh, sameIP } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
 import { readHosts, updateHosts } from '../hosts.js';
 import { local } from '../image.js';
@@ -201,6 +202,11 @@ const rollbackScript = String.raw`
 step=34
 [ ! -e "$pending" ] && [ ! -e "$backup" ]
 release="$releases/$previous"
+domain=
+if [ -f "$release/site.caddy" ]; then
+  domain=$(awk 'NR == 2 && NF == 2 && $2 == "{" {print $1}' "$release/site.caddy")
+  [[ "$domain" =~ ^[a-z0-9-]+([.][a-z0-9-]+)+$ ]]
+fi
 expected=$(cat "$release/image_id")
 [[ "$expected" =~ ^sha256:[0-9a-f]{64}$ ]]
 tag="$app:rel-$previous"
@@ -242,6 +248,7 @@ step=39
 tmp=$(mktemp "$releases/.current.XXXXXXXX")
 printf '%s\n' "$previous" > "$tmp"
 mv -fT -- "$tmp" "$releases/current"
+printf 'DOMAIN=%s\n' "$domain"
 printf 'DONE=yes\n'
 `;
 
@@ -518,14 +525,32 @@ fingerprint=$({
   if (rollback) {
     result.from = from;
     result.to = to;
+    let domain;
     try {
-      await execute(guard + `deep_route=${quote(deepRoute ?? '')}\n` + rollbackScript);
+      const completed = await execute(guard + `deep_route=${quote(deepRoute ?? '')}\n` + rollbackScript);
       result.current = to;
+      domain = completed.get('DOMAIN');
     } catch (error) {
       const state = await remote(String.raw`if [ -f "$releases/current" ]; then printf 'CURRENT=%s\n' "$(cat "$releases/current")"; fi`)
         .catch(() => null);
       result.current = state ? state.get('CURRENT') || null : '未确认';
       fail(error.message + ' current 当前指向 ' + (result.current ?? '无') + '。', error.exitCode);
+    }
+    if (domain) {
+      try {
+        const type = isIP(target.host) === 6 ? 'AAAA' : 'A';
+        const resolver = new Resolver({ timeout: 3000, tries: 1 });
+        const addresses = await resolveDoh(domain, type).catch(() =>
+          type === 'AAAA' ? resolver.resolve6(domain) : resolver.resolve4(domain));
+        if (!addresses.some(address => sameIP(address, target.host))) fail('DNS 未解析到目标 IP');
+        const check = await probeHttps(domain, target.host, 10_000);
+        if (!check.ok) fail(check.error || `HTTPS 状态码 ${check.code || '无响应'}`);
+      } catch (error) {
+        fail(`已回退到版本 ${to}，但公网检查未通过（${error.message}）`);
+      }
+      result.message = `回滚完成，公网可访问 https://${domain}`;
+    } else {
+      result.message = '回滚完成，容器与路由检查通过';
     }
     return;
   }

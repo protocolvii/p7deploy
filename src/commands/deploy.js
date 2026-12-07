@@ -20,7 +20,7 @@ const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const write = (path, content) => `printf '%s\\n' ${quote(content)} > "${path}"`;
 const good = code => /^[23]\d\d$/.test(code);
 const normalizedIP = ip => isIP(ip) === 6 ? new URL(`http://[${ip}]/`).hostname : ip;
-const sameIP = (a, b) => normalizedIP(a) === normalizedIP(b);
+export const sameIP = (a, b) => normalizedIP(a) === normalizedIP(b);
 
 function fail(message, exitCode = 3) {
   throw Object.assign(new Error(message), { exitCode });
@@ -107,7 +107,7 @@ probe() {
 }
 `;
 
-async function resolveDoh(domain, type) {
+export async function resolveDoh(domain, type) {
   // fake-ip 代理会让系统 DNS 返回假地址，优先通过 DoH 查询。
   const url = new URL('https://dns.alidns.com/resolve');
   url.search = new URLSearchParams({ name: domain, type });
@@ -117,7 +117,7 @@ async function resolveDoh(domain, type) {
   return Array.isArray(records?.Answer) ? records.Answer.map(answer => answer?.data) : [];
 }
 
-async function probeHttps(domain, host, budget) {
+export async function probeHttps(domain, host, budget) {
   const origin = new URL(`https://${domain}/`);
   // fake-ip 代理会让系统 DNS 返回假地址，用 --resolve 固定连接目标机。
   const resolve = `${origin.hostname}:443:${normalizedIP(host)}`;

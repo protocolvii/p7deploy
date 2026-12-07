@@ -20,6 +20,8 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 `host rm` 默认普通停机，保留磁盘且继续计费。`--released` 停机并释放实例，磁盘按各自的随实例释放设置处理。两种操作完成后都会移除本地主机登记。停机和释放前通过 SSH 检查运行中的容器（排除 `p7-caddy`）、`/srv/` 应用目录及 Caddy 站点文件。存在远端项目痕迹或本地登记项目时须先逐个撤下或清除项目。SSH 无法连接时，仅在计划明确列出风险且通过 `--force` 批准时继续。关机最多等待 90 秒确认状态为 `Stopped`。释放遇到实例状态类错误时退避重试，并在确认实例查不到后更新清单。
 
+`bootstrap` 自动执行只读预检。需要安装软件、准备网络或 Caddy 时，输出变更计划并以退出码 2 结束。带 `--approve-plan <token>` 重跑会重新预检，计划一致才执行。已经就绪时直接报告结果。
+
 `bootstrap` 按固定的 linux/amd64 manifest digest 拉取 Caddy 镜像。Docker Hub 和 `--mirror` 指定的镜像站使用同一 digest。本机拉取并传输时也在目标机校验加载结果。创建容器前，镜像 ID 或 RepoDigests 须匹配期望 digest，启动时禁止拉取。复用已有 `p7-caddy` 容器时提示镜像来源未校验。
 
 ## 目录与归属
@@ -43,13 +45,13 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 部署检查应用归属、候选状态和现有服务，按需取得确认。镜像经 SSH 传到目标机或复用经核验的镜像。随后保存版本配置，登记候选版本并启动容器。有域名时配置 Caddy 站点，并按需管理 DNS。验收核对容器处于 `running` 状态且镜像 ID 与发布一致。容器内首页 `/` 须返回 2xx 或 3xx，传入 `--deep-route <path>` 时按相同规则额外检查该站内路由。有域名时检查 DNS 是否解析到目标 IP，并用 GET 检查公网 HTTPS 首页。允许最多 5 次同源 HTTPS 重定向，每跳核对目标 IP，最终须返回 2xx 并通过 TLS 证书校验。无域名时，从目标机直连容器首页，要求返回 2xx 或 3xx。
 
-验收通过后写入版本的 `committed` 标记，以原子移动更新 `current` 指针，再移除候选标记。未完成的候选在 30 分钟内阻止新的发布操作，超过 30 分钟的有效候选标记可自动清除。确认对应发布已经停止后，也可用 `deploy --forget-candidate` 查看并批准删除候选标记。此操作仅清除标记。回滚从带 `committed` 标记的历史版本中选择目标，核对容器运行状态、镜像 ID 和容器内首页。传入 `--deep-route <path>` 时额外检查该路由，验收通过后更新 `current`。
+验收通过后写入版本的 `committed` 标记，以原子移动更新 `current` 指针，再移除候选标记。未完成的候选在 30 分钟内阻止新的发布操作，超过 30 分钟的有效候选标记可自动清除。确认对应发布已经停止后，也可用 `deploy --forget-candidate` 查看并批准删除候选标记。此操作仅清除标记。回滚从带 `committed` 标记的历史版本中选择目标，核对容器运行状态、镜像 ID 和容器内首页。传入 `--deep-route <path>` 时额外检查该路由，容器验收通过后更新 `current`。有域名时沿用部署的公网验收规则检查目标版本的域名。公网验收失败时返回退出码 3，保留已更新的 `current`。
 
 `stop` 暂停应用，`start` 恢复运行。`down` 撤下站点并停止容器，保留恢复所需的清单与数据。`rm --purge` 删除应用数据、部署配置及符合归属条件的 DNS 记录。
 
 ## 凭据
 
-用户本人在终端运行 `p7deploy auth`，将 AccessKey 和可选 STS Token 写入家目录的 `~/.p7deploy/credentials.json`，文件权限为 `0600`。工具只从该文件读取凭据。缺少凭据时，请由用户本人运行 `p7deploy auth`。
+用户本人在终端运行 `p7deploy auth`，使用输入的 AccessKey 和可选 STS Token 调用 DescribeRegions 验证，通过后写入家目录的 `~/.p7deploy/credentials.json`，文件权限为 `0600`。工具只从该文件读取凭据。缺少凭据时，请由用户本人运行 `p7deploy auth`。
 
 ## 命令与参数
 
@@ -62,7 +64,7 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `host new` | `--region <id>`、`--zone <id>`、`--name <name>`、`--spec small\|medium\|large`、`--approve-plan <token>`、`--yes` |
 | `host ls` | 通用参数 |
 | `host rm <name\|id>` | `--stopped`、`--released`、`--force`、`--approve-plan <token>`、`--yes` |
-| `bootstrap` | `--host <ip>`、`--mirror <url 或 prefix:url>` |
+| `bootstrap` | `--host <ip>`、`--user <name>`、`--key <path>`、`--mirror <url 或 prefix:url>`、`--approve-plan <token>` |
 | `deploy` | `--host <ip>`、`--image <ref>` 或 `--build`、`--dockerfile <path>`、`--context <dir>`、`--tag <tag>`、`--env <name>`、`--build-timeout <seconds>`、`--app <name>`、`--domain <fqdn>`、`--base-domain <zone>`、`--no-dns`、`--deep-route <path>`、`--approve-plan <token>`、`--forget-candidate`、`--force` |
 | `status`、`start` | `--host <ip>`、`--app <name>` |
 | `rollback` | `--host <ip>`、`--app <name>`、`--deep-route <path>`、`--approve-plan <token>` |

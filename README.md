@@ -83,7 +83,7 @@ p7deploy --help
 | `host new` | 生成创建主机的计划 | `p7deploy host new` |
 | `host ls` | 查看本地已登记的主机 | `p7deploy host ls` |
 | `host rm` | 为工具创建并登记的主机生成停机计划，释放实例用 `--released` | `p7deploy host rm p7-web` |
-| `bootstrap` | 检查主机并准备 Docker、网络和 Caddy（反向代理） | `p7deploy bootstrap --host 203.0.113.10` |
+| `bootstrap` | 检查主机，需要变更时确认一次计划，再准备 Docker、网络和 Caddy（反向代理） | `p7deploy bootstrap --host 203.0.113.10` |
 | `deploy` | 构建或复用本地镜像，上传并验收 | `p7deploy deploy --host 203.0.113.10 --app shop --build` |
 | `status` | 查看应用当前部署状态 | `p7deploy status --host 203.0.113.10 --app shop` |
 | `rollback` | 回到上一个已通过验收并记录的版本 | `p7deploy rollback --host 203.0.113.10 --app shop` |
@@ -100,7 +100,7 @@ p7deploy --help
 
 - **多应用与归属**。一台主机可以跑多个应用，Caddy 按域名把请求转给对应应用。每个应用有自己的数据目录，同一台主机上的 `--app` 名称须唯一。首次部署会登记本地安装的归属标识。看到「已由另一个部署端占用」时，先核实是哪个应用，明确要接管后才加 `--force`。
 - **换域名**。沿用同一个 `--host`、`--app` 和要保留的镜像，带 `--domain <新域名>` 重新部署。新域名的主域必须能在账号中管理。工具会尝试撤销自己创建且仍匹配的旧解析，用户自己建的解析会保留。
-- **回滚**。用 `status` 核对当前发布，再用 `rollback` 回到上一个已记录的成功发布。回滚恢复发布版本，应用数据目录继续使用现有内容。
+- **回滚**。用 `status` 核对当前发布，再用 `rollback` 回到上一个已记录的成功发布。回滚恢复发布版本，应用数据目录继续使用现有内容。有域名时，更新当前版本指针后还会验收公网 HTTPS。
 - **下线与删除**。`down` 撤站并停止容器，会尝试移除工具自己创建的解析，保留数据和恢复所需的清单。`rm --purge` 一并删除数据、发布配置和符合归属条件的解析，应在确认无需保留数据后执行。
 
 ## 主机接入与规格

@@ -1,5 +1,5 @@
 import { saveCredentials, CRED_FILE } from '../credentials.js';
-import { createClients, describeError, buildRequest, ecsPkg } from '../providers/aliyun/client.js';
+import { createClients, buildRequest, ecsPkg } from '../providers/aliyun/client.js';
 
 function askHidden(prompt) {
   return new Promise((resolve, reject) => {
@@ -61,17 +61,24 @@ export async function run({ flags, positional }) {
     process.exit(2);
   }
 
-  const file = await saveCredentials({ accessKeyId, accessKeySecret, securityToken: securityToken || undefined });
-
+  const credentials = { accessKeyId, accessKeySecret, securityToken: securityToken || undefined };
   try {
-    const { ecs } = createClients({ accessKeyId, accessKeySecret, securityToken }, 'cn-shanghai');
+    const { ecs } = createClients(credentials, 'cn-shanghai');
     await ecs.describeRegions(buildRequest(ecsPkg, 'DescribeRegions', {}));
-    process.stdout.write(`凭据已保存并验证通过：${file}\n`);
   } catch (error) {
-    const detail = describeError(error);
-    process.stderr.write(`凭据已保存到 ${file}，但调用失败：${detail.code}${detail.hint ? ` — ${detail.hint}` : ''}\n`);
+    const code = String(error?.code ?? '');
+    const status = Number(error?.statusCode ?? error?.data?.statusCode);
+    let reason = '网络或服务不可达，请检查连通性或稍后重试。';
+    if (/^(InvalidAccessKey|MissingAccessKey|Signature|InvalidSecurityToken|MissingSecurityToken|SecurityToken|InvalidToken|ExpiredToken|InvalidAccessToken|AuthFailure)/i.test(code) || status === 401) {
+      reason = '凭据被拒绝，请核对 AccessKey 与 STS Token。';
+    } else if (/Forbidden|NoPermission|AccessDenied|Unauthorized|NotAuthorized/i.test(code) || status === 403) {
+      reason = '权限不足，请核对 DescribeRegions 权限。';
+    }
+    process.stderr.write(`验证失败：${reason}原有凭据未改动。\n`);
     process.exit(3);
   }
+  const file = await saveCredentials(credentials);
+  process.stdout.write(`凭据已保存并验证通过：${file}\n`);
 }
 
 export const meta = {

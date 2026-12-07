@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { CRED_DIR } from './credentials.js';
 
@@ -33,15 +34,73 @@ async function writeHosts(hosts) {
   }
 }
 
+const lockFile = join(lock, 'lock.json');
+const recovery = join(lock, 'recovery');
+
+function lockError() {
+  const quoted = "'" + lock.replaceAll("'", "'\\''") + "'";
+  return new Error(`另一个进程正在写主机清单，或上次异常退出留下了锁。确认没有写入进程后，若目录内有残留文件请先移除，再执行 rmdir -- ${quoted}`);
+}
+
+async function staleLock() {
+  try {
+    const { pid, startedAt, host } = JSON.parse(await readFile(lockFile, 'utf8'));
+    if (host !== hostname() || !Number.isSafeInteger(pid) || pid <= 0 ||
+        typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return false;
+    process.kill(pid, 0);
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+  return false;
+}
+
+async function acquireLock() {
+  try {
+    await mkdir(lock, { mode: 0o700 });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    if (!await staleLock()) throw lockError();
+    // 同一时刻只允许一个进程清理残留锁，认领后重查元数据。
+    await mkdir(recovery, { mode: 0o700 }).catch(() => { throw lockError(); });
+    try {
+      if (!await staleLock()) throw lockError();
+      await unlink(lockFile);
+    } finally {
+      await rmdir(recovery);
+    }
+    await rmdir(lock);
+    await mkdir(lock, { mode: 0o700 }).catch(retryError => {
+      if (retryError.code === 'EEXIST') throw lockError();
+      throw retryError;
+    });
+  }
+}
+
 export async function updateHosts(update) {
   await mkdir(CRED_DIR, { recursive: true, mode: 0o700 });
   await chmod(CRED_DIR, 0o700);
-  await mkdir(lock, { mode: 0o700 });
+  await acquireLock();
+  const owned = await stat(lock);
+  const metadata = JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), host: hostname() });
   try {
+    await writeFile(lockFile, metadata, { mode: 0o600, flag: 'wx' });
     const hosts = await readHosts();
     await update(hosts);
     await writeHosts(hosts);
   } finally {
-    await rmdir(lock);
+    const current = await stat(lock).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (current?.ino === owned.ino && current.dev === owned.dev) {
+      const contents = await readFile(lockFile, 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (contents === metadata) {
+        await unlink(lockFile);
+        await rmdir(lock);
+      } else if (contents === undefined) {
+        await rmdir(lock);
+      }
+    }
   }
 }

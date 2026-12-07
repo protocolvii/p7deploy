@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
@@ -85,15 +86,17 @@ function mirrorOptions(value) {
   }));
 }
 
-function pullScript(mirrors) {
-  return `
-for ref in ${quote(CADDY_REF)} ${quote(CADDY_TAG)}; do
+const cachedCaddy = `
+for ref in ${quote(CADDY_REF)} ${quote(CADDY_TRANSFER_TAG)} ${quote(CADDY_TAG)}; do
   if digests=$(docker image inspect -f '{{range .RepoDigests}}{{println .}}{{end}}' "$ref" 2>/dev/null) &&
      grep -q ${quote('@' + CADDY_DIGEST + '$')} <<< "$digests"; then
     printf 'IMAGE_REF=%s\\n' "$ref"
     exit 0
   fi
-done
+done`;
+
+function pullScript(mirrors) {
+  return `${cachedCaddy}
 if docker pull --platform ${PLATFORM} ${CADDY_REF} >/dev/null 2>&1; then
   printf 'IMAGE_REF=%s\\n' ${CADDY_REF}
   exit 0
@@ -177,17 +180,24 @@ function caller(target) {
   };
 }
 
-async function confirm(target, resources, impact) {
+function approve(target, flags, result, resources, snapshot) {
+  if (!resources.length) return;
   const plan = {
+    command: 'bootstrap',
     account: target.user,
     host: target.host,
     resources,
-    impact,
-    estimatedCost: '无新增云资源或软件许可费用。下载流量费用取决于现有主机计费方式。'
+    snapshot,
+    impact: '安装软件包可能重启受影响的服务，网络和容器按资源清单创建或启动。',
+    estimatedCost: '无新增云资源或软件许可费用。下载和镜像传输可能产生流量费用，按现有主机计费方式计算。'
   };
-  if (Array.isArray(resources) && resources.length) {
-    process.stderr.write('将变更：' + resources.join('；') + '\n');
-  }
+  const token = createHash('sha256').update(JSON.stringify(plan)).digest('hex');
+  if (flags['approve-plan'] === token) return;
+  const command = ['p7deploy', 'bootstrap', '--host', target.host, '--user', target.user,
+    '--key', quote(target.key), ...(flags.mirror ? ['--mirror', quote(flags.mirror)] : []),
+    ...(flags.json ? ['--json'] : []), '--approve-plan', token].join(' ');
+  result.plan = { ...plan, token, approveCommand: command };
+  fail('请核对当前计划后执行：' + command);
 }
 
 export async function run({ flags }) {
@@ -233,47 +243,11 @@ export async function run({ flags }) {
     progress(ports.get('PORTS') === 'reused' ? '端口 80/443 由 p7-caddy 使用' : '端口 80/443 未占用');
 
     let docker = await remote('Docker 检查', DOCKER);
-    if (docker.get('DOCKER_STATE') === 'missing') {
-      await confirm(target, ['docker.io', 'docker-compose-v2', 'docker.service'],
-        '执行 apt-get update、安装软件包，并启用和启动 Docker。软件包安装可能重启受影响的系统服务。');
-      docker = await remote('Docker 安装', `
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2
-systemctl enable --now docker
-` + DOCKER, 600_000);
-      result.docker.installed = true;
-      await remote('端口检查', PORTS);
-    } else {
-      result.docker.reused = true;
+    const dockerMissing = docker.get('DOCKER_STATE') === 'missing';
+    if (!dockerMissing && !docker.get('DOCKER_VERSION')) {
+      fail('Docker 已安装但服务不可用。', '请检查 Docker 服务及 SSH 用户的 Docker 权限。');
     }
-    const dockerVersion = docker.get('DOCKER_VERSION');
-    if (!dockerVersion) fail('Docker 已安装但服务不可用。', '请检查 Docker 服务及 SSH 用户的 Docker 权限。');
-    result.docker.version = dockerVersion;
-    progress(`docker ${result.docker.reused ? '复用' : '安装'} ${dockerVersion}`);
-
-    const network = await remote('网络初始化', `
-if docker network inspect p7net >/dev/null 2>&1; then
-  printf 'NETWORK=reused\\n'
-else
-  docker network create --driver bridge p7net >/dev/null
-  printf 'NETWORK=created\\n'
-fi
-docker network inspect p7net >/dev/null
-`);
-    if (!['reused', 'created'].includes(network.get('NETWORK'))) {
-      fail('未能确认 p7net 状态。', '请检查目标机 Docker 网络后重试。', 3);
-    }
-    const reusedNetwork = network.get('NETWORK') === 'reused';
-    result.network = { reused: reusedNetwork, created: !reusedNetwork };
-    progress(`网络 ${reusedNetwork ? '复用' : '新建'} p7net`);
-
-    await remote('Caddy 目录初始化', `
-mkdir -p /etc/caddy/sites /var/lib/caddy
-if [ ! -e /etc/caddy/Caddyfile ] && [ ! -L /etc/caddy/Caddyfile ]; then
-  (set -o noclobber; printf 'import sites/*.caddy\\n' > /etc/caddy/Caddyfile)
-fi
-`);
-    const caddy = await remote('Caddy 检查', `
+    const caddy = dockerMissing ? new Map([['CADDY', 'missing']]) : await remote('Caddy 检查', `
 if running=$(docker container inspect -f '{{.State.Running}}' p7-caddy 2>/dev/null); then
   mounts=$(docker container inspect -f '{{range .Mounts}}{{println .Source .Destination}}{{end}}' p7-caddy)
   if ! grep -Fxq '/etc/caddy /etc/caddy' <<< "$mounts" ||
@@ -293,6 +267,67 @@ fi
     if (state === 'incompatible') {
       fail('现有 p7-caddy 的挂载与部署要求不一致。', '请自行检查并处理同名容器后重试。');
     }
+    const setup = await remote('初始化状态检查', `
+if [ -d /etc/caddy/sites ]; then printf 'SITES=yes\\n'; fi
+if [ -d /var/lib/caddy ]; then printf 'DATA=yes\\n'; fi
+if [ -e /etc/caddy/Caddyfile ] || [ -L /etc/caddy/Caddyfile ]; then printf 'CONFIG=yes\\n'; fi
+${dockerMissing ? '' : `if docker network inspect p7net >/dev/null 2>&1; then printf 'NETWORK=yes\\n'; fi`}
+`);
+    const resources = dockerMissing ? ['docker.io', 'docker-compose-v2', 'docker.service'] : [];
+    if (!setup.has('NETWORK')) resources.push('新建网络 p7net');
+    if (!setup.has('SITES')) resources.push('/etc/caddy/sites');
+    if (!setup.has('DATA')) resources.push('/var/lib/caddy');
+    if (!setup.has('CONFIG')) resources.push('/etc/caddy/Caddyfile');
+    const cachedRef = state === 'missing' && !dockerMissing
+      ? (await remote('Caddy 镜像缓存检查', cachedCaddy)).get('IMAGE_REF') ?? null : null;
+    if (state === 'missing') {
+      if (!cachedRef) resources.push('拉取 Caddy 镜像 ' + CADDY_REF);
+      resources.push('创建 p7-caddy');
+    }
+    if (state === 'false') resources.push('启动 p7-caddy');
+    approve(target, flags, result, resources, {
+      docker: docker.get('DOCKER_STATE'), version: docker.get('DOCKER_VERSION') ?? null,
+      caddy: state, cachedRef, ports: ports.get('PORTS'), key: target.key, mirrors: mirrors.map(({ url }) => url)
+    });
+
+    if (dockerMissing) {
+      docker = await remote('Docker 安装', `
+apt-get update
+DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2
+systemctl enable --now docker
+` + DOCKER, 600_000);
+      result.docker.installed = true;
+      await remote('端口检查', PORTS);
+    } else {
+      result.docker.reused = true;
+    }
+    const dockerVersion = docker.get('DOCKER_VERSION');
+    if (!dockerVersion) fail('Docker 已安装但服务不可用。', '请检查 Docker 服务及 SSH 用户的 Docker 权限。');
+    result.docker.version = dockerVersion;
+    progress(`docker ${result.docker.reused ? '复用' : '安装'} ${dockerVersion}`);
+
+    const network = setup.has('NETWORK') ? new Map([['NETWORK', 'reused']]) : await remote('网络初始化', `
+if docker network inspect p7net >/dev/null 2>&1; then
+  printf 'NETWORK=reused\\n'
+else
+  docker network create --driver bridge p7net >/dev/null
+  printf 'NETWORK=created\\n'
+fi
+docker network inspect p7net >/dev/null
+`);
+    if (!['reused', 'created'].includes(network.get('NETWORK'))) {
+      fail('未能确认 p7net 状态。', '请检查目标机 Docker 网络后重试。', 3);
+    }
+    const reusedNetwork = network.get('NETWORK') === 'reused';
+    result.network = { reused: reusedNetwork, created: !reusedNetwork };
+    progress(`网络 ${reusedNetwork ? '复用' : '新建'} p7net`);
+
+    if (!['SITES', 'DATA', 'CONFIG'].every(field => setup.has(field))) await remote('Caddy 目录初始化', `
+mkdir -p /etc/caddy/sites /var/lib/caddy
+if [ ! -e /etc/caddy/Caddyfile ] && [ ! -L /etc/caddy/Caddyfile ]; then
+  (set -o noclobber; printf 'import sites/*.caddy\\n' > /etc/caddy/Caddyfile)
+fi
+`);
     if (state === 'true' || state === 'false') {
       if (state === 'false') await remote('Caddy 启动', 'docker start p7-caddy >/dev/null');
       result.caddy.reused = true;
@@ -301,9 +336,7 @@ fi
       result.warnings.push(message);
       process.stderr.write(message + '\n');
     } else {
-      await confirm(target, [CADDY_TAG], '下载指定 digest 的 Caddy 镜像。');
-      const pulled = await remote('Caddy 镜像准备', pullScript(mirrors), 900_000);
-      let ref = pulled.get('IMAGE_REF');
+      let ref = cachedRef ?? (await remote('Caddy 镜像准备', pullScript(mirrors), 900_000)).get('IMAGE_REF');
       let localId;
       if (!ref) {
         progress('目标机拉取失败，改用本机拉取后传输');
@@ -318,11 +351,11 @@ printf 'ACTUAL=%s\\n' "$actual"
 `);
       const id = verifyImage(inspected.get('ACTUAL'), localId);
       await remote('Caddy 创建', `
-docker tag ${quote(id)} ${CADDY_TAG}
-[ "$(docker image inspect -f '{{.Id}}' ${CADDY_TAG})" = ${quote(id)} ]
+docker tag ${quote(id)} ${CADDY_TRANSFER_TAG}
+[ "$(docker image inspect -f '{{.Id}}' ${CADDY_TRANSFER_TAG})" = ${quote(id)} ]
 docker run -d --pull=never --platform ${PLATFORM} --name p7-caddy --restart unless-stopped \\
   --network p7net -p 80:80 -p 443:443 -p 443:443/udp \\
-  -v /etc/caddy:/etc/caddy -v /var/lib/caddy:/data ${CADDY_TAG} >/dev/null
+  -v /etc/caddy:/etc/caddy -v /var/lib/caddy:/data ${CADDY_TRANSFER_TAG} >/dev/null
 `);
       result.caddy.created = true;
     }
@@ -348,7 +381,7 @@ printf 'CADDY_VERSION=%s\\n' "$version"
   }
 
   if (json) process.stdout.write(JSON.stringify(result) + '\n');
-  else if (result.ready) process.stdout.write('完成：可以部署\n');
+  else if (result.ready) process.stdout.write('已就绪\n');
 }
 
 // 实现说明
