@@ -225,6 +225,26 @@ async function chooseImage(ecs) {
   fail('ImageUnavailable', '未找到可用的 Ubuntu 24.04 x86_64 公共镜像。', '请换区域后重试。');
 }
 
+async function specOptions(ecs, zone, current, priceParams) {
+  const names = ['small', 'medium', 'large'];
+  const rows = [];
+  for (const spec of names) {
+    try {
+      const type = await chooseType(ecs, zone, spec);
+      if (!type) {
+        rows.push(`${spec} 无货`);
+        continue;
+      }
+      const price = await quote(ecs, { ...priceParams, instanceType: type.instanceTypeId });
+      const cost = price?.amount != null ? `¥${Number(price.amount).toFixed(3)}/小时` : '价格未知';
+      rows.push(`${spec} ${type.cpuCoreCount}核${type.memorySize}G ${cost}${spec === current ? '（当前）' : ''}`);
+    } catch {
+      rows.push(`${spec} 不可用`);
+    }
+  }
+  return `规格档位对比：${rows.join('，')}。换档加 --spec medium 或 --spec large 重跑本命令。`;
+}
+
 async function quote(ecs, params) {
   try {
     const body = await ecs('DescribePrice', { ...params, priceUnit: 'Hour', amount: 1 });
@@ -538,7 +558,12 @@ export async function run({ flags }) {
         }
       }
     }
-    if (!approveHostPlan(plan, approvalFlags, command, planLines(plan))) {
+    const lines = planLines(plan);
+    if (!existing) {
+      // 只在计划文本里给出三档对比，不进入计划对象，避免影响确认令牌。
+      lines.push(await specOptions(ecs, zone, settings.spec, priceParams));
+    }
+    if (!approveHostPlan(plan, approvalFlags, command, lines)) {
       // 只输出计划：需要用户确认后带令牌重跑。
       process.exitCode = 2;
       return;
