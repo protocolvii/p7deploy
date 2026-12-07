@@ -20,6 +20,8 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 `host rm` 默认普通停机，保留磁盘且继续计费。`--released` 停机并释放实例，磁盘按各自的随实例释放设置处理。两种操作完成后都会移除本地主机登记。停机和释放前通过 SSH 检查运行中的容器（排除 `p7-caddy`）、`/srv/` 应用目录及 Caddy 站点文件。存在远端项目痕迹或本地登记项目时须先逐个撤下或清除项目。SSH 无法连接时，仅在计划明确列出风险且通过 `--force` 批准时继续。关机最多等待 90 秒确认状态为 `Stopped`。释放遇到实例状态类错误时退避重试，并在确认实例查不到后更新清单。
 
+`bootstrap` 按固定的 linux/amd64 manifest digest 拉取 Caddy 镜像。Docker Hub 和 `--mirror` 指定的镜像站使用同一 digest。本机拉取并传输时也在目标机校验加载结果。创建容器前，镜像 ID 或 RepoDigests 须匹配期望 digest，启动时禁止拉取。复用已有 `p7-caddy` 容器时提示镜像来源未校验。
+
 ## 目录与归属
 
 | 位置 | 用途 |
@@ -35,13 +37,13 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `/srv/<app>/releases/current` | 已提交的当前版本指针 |
 | `/etc/caddy/sites/<app>.caddy` | Caddy 站点配置 |
 
-本地安装标识写在 `~/.p7deploy/owner.json`。应用已有不同归属时，`deploy` 默认中止，`--force` 可显式接管。主机操作要求本地清单的 `createdBy` 为 `true`。释放还核对 `/srv/.p7deploy/host.json` 的 `created_by` 为 `true`。新建主机通过 cloud-init 写入远端归属清单。SSH 无法连接时，`--force` 允许以本地归属继续执行。DNS 只删除登记了 `created: true` 且重新核对匹配的记录，复用的解析保留。远端镜像清理以发布清单为归属依据，并检查镜像是否仍被引用。
+本地安装标识写在 `~/.p7deploy/owner.json`。应用已有不同归属时，`deploy` 默认中止，`--force` 可显式接管。主机操作要求本地清单的 `createdBy` 为 `true`。释放还核对 `/srv/.p7deploy/host.json` 的 `created_by` 为 `true`。新建主机通过 cloud-init 写入远端归属清单。SSH 无法连接时，`--force` 允许以本地归属继续执行。DNS 只删除登记了 `created: true` 且重新核对匹配的记录，复用的解析保留。本地镜像清理以有效的 `p7deploy.app` label 为归属依据，跳过未标记镜像。远端镜像清理以发布清单为归属依据，并检查镜像是否仍被引用。
 
 ## 发布与恢复
 
-部署检查应用归属、候选状态和现有服务，按需取得确认。镜像经 SSH 传到目标机或复用经核验的镜像。随后保存版本配置，登记候选版本并启动容器。有域名时配置 Caddy 站点，并按需管理 DNS。验收核对容器、镜像及访问结果。有域名时检查 HTTPS，无域名时检查主机内直连。
+部署检查应用归属、候选状态和现有服务，按需取得确认。镜像经 SSH 传到目标机或复用经核验的镜像。随后保存版本配置，登记候选版本并启动容器。有域名时配置 Caddy 站点，并按需管理 DNS。验收核对容器处于 `running` 状态且镜像 ID 与发布一致。容器内首页 `/` 须返回 2xx 或 3xx，传入 `--deep-route <path>` 时按相同规则额外检查该站内路由。有域名时检查 DNS 是否解析到目标 IP，并用 GET 检查公网 HTTPS 首页。允许最多 5 次同源 HTTPS 重定向，每跳核对目标 IP，最终须返回 2xx 并通过 TLS 证书校验。无域名时，从目标机直连容器首页，要求返回 2xx 或 3xx。
 
-验收通过后写入版本的 `committed` 标记，以原子移动更新 `current` 指针，再移除候选标记。未完成的候选在 30 分钟内阻止新的发布操作，超过 30 分钟的有效候选标记可自动清除。确认对应发布已经停止后，也可用 `deploy --forget-candidate` 查看并批准删除候选标记。此操作仅清除标记。回滚从带 `committed` 标记的历史版本中选择目标。
+验收通过后写入版本的 `committed` 标记，以原子移动更新 `current` 指针，再移除候选标记。未完成的候选在 30 分钟内阻止新的发布操作，超过 30 分钟的有效候选标记可自动清除。确认对应发布已经停止后，也可用 `deploy --forget-candidate` 查看并批准删除候选标记。此操作仅清除标记。回滚从带 `committed` 标记的历史版本中选择目标，核对容器运行状态、镜像 ID 和容器内首页。传入 `--deep-route <path>` 时额外检查该路由，验收通过后更新 `current`。
 
 `stop` 暂停应用，`start` 恢复运行。`down` 撤下站点并停止容器，保留恢复所需的清单与数据。`rm --purge` 删除应用数据、部署配置及符合归属条件的 DNS 记录。
 
@@ -61,8 +63,9 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | `host ls` | 通用参数 |
 | `host rm <name\|id>` | `--stopped`、`--released`、`--force`、`--approve-plan <token>`、`--yes` |
 | `bootstrap` | `--host <ip>`、`--mirror <url 或 prefix:url>` |
-| `deploy` | `--host <ip>`、`--image <ref>` 或 `--build`、`--dockerfile <path>`、`--context <dir>`、`--tag <tag>`、`--env <name>`、`--build-timeout <seconds>`、`--app <name>`、`--domain <fqdn>`、`--base-domain <zone>`、`--no-dns`、`--approve-plan <token>`、`--forget-candidate`、`--force` |
+| `deploy` | `--host <ip>`、`--image <ref>` 或 `--build`、`--dockerfile <path>`、`--context <dir>`、`--tag <tag>`、`--env <name>`、`--build-timeout <seconds>`、`--app <name>`、`--domain <fqdn>`、`--base-domain <zone>`、`--no-dns`、`--deep-route <path>`、`--approve-plan <token>`、`--forget-candidate`、`--force` |
 | `status`、`start` | `--host <ip>`、`--app <name>` |
-| `rollback`、`stop`、`down`、`rm --purge` | `--host <ip>`、`--app <name>`、`--approve-plan <token>` |
+| `rollback` | `--host <ip>`、`--app <name>`、`--deep-route <path>`、`--approve-plan <token>` |
+| `stop`、`down`、`rm --purge` | `--host <ip>`、`--app <name>`、`--approve-plan <token>` |
 | `prune --local` | `--apply`、`--approve-plan <token>` |
 | `prune --host <ip>` | `--app <name>`、`--apply`、`--approve-plan <token>`、`--keep <n>` |

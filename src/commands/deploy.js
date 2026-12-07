@@ -88,6 +88,61 @@ PYTHON
 }
 `;
 
+export function deepRouteOption(value) {
+  if (value === undefined) return null;
+  if (typeof value !== 'string' || !/^\/(?!\/)[^\s\\#]*$/.test(value) || /[\x00-\x1f\x7f]/.test(value)) {
+    fail('--deep-route 必须提供以 / 开头的站内路径。', 2);
+  }
+  return value;
+}
+
+export const containerProbe = `
+probe() {
+  if docker exec "$id" sh -c 'command -v curl >/dev/null 2>&1'; then
+    docker exec "$id" curl -q --noproxy '*' --globoff -sI -m 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080$1" || true
+  else
+    out=$(docker exec "$id" wget -q -T 10 -S -O /dev/null "http://127.0.0.1:8080$1" 2>&1 || true)
+    printf '%s' "$out" | awk '/HTTP\\//{print $2; exit}'
+  fi
+}
+`;
+
+async function resolveDoh(domain, type) {
+  // fake-ip 代理会让系统 DNS 返回假地址，优先通过 DoH 查询。
+  const url = new URL('https://dns.alidns.com/resolve');
+  url.search = new URLSearchParams({ name: domain, type });
+  const response = await fetch(url, { signal: AbortSignal.timeout(3000), redirect: 'error' });
+  if (response.status !== 200) throw new Error(`DoH HTTP ${response.status}`);
+  const records = await response.json();
+  return Array.isArray(records?.Answer) ? records.Answer.map(answer => answer?.data) : [];
+}
+
+async function probeHttps(domain, host, budget) {
+  const origin = new URL(`https://${domain}/`);
+  // fake-ip 代理会让系统 DNS 返回假地址，用 --resolve 固定连接目标机。
+  const resolve = `${origin.hostname}:443:${normalizedIP(host)}`;
+  let url = origin;
+  const deadline = Date.now() + budget;
+  for (let hops = 0; ; hops += 1) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { error: '请求超时' };
+    const response = await local('curl', ['-q', '--noproxy', '*', '--resolve', resolve, '--globoff', '-s', '-m',
+      String(remaining / 1000), '-o', '/dev/null', '-w', '%{http_code} %{remote_ip} %{redirect_url}', url.href],
+    remaining + 100).catch(() => null);
+    if (!response) return { error: 'GET 请求失败' };
+    const [, code, ip, redirect] = /^(\d{3})(?: (\S+))?(?: (.*))?$/.exec(response) ?? [];
+    if (!code || !sameIP(ip, host)) return { code, ip, error: '响应 IP 与目标机不符' };
+    if (/^2\d\d$/.test(code)) return { code, ok: true };
+    if (!/^3\d\d$/.test(code) || !redirect) return { code, ip };
+    if (hops === 5) return { code, ip, error: '重定向超过 5 跳', terminal: true };
+    const next = URL.canParse(redirect, url) ? new URL(redirect, url) : null;
+    if (!next || next.origin !== origin.origin || next.username || next.password) {
+      return { code, ip, error: '重定向目标必须与原 HTTPS 地址同源', terminal: true };
+    }
+    url = next;
+  }
+}
+
 function options(flags) {
   const host = textFlag(flags.host);
   const image = textFlag(flags.image);
@@ -240,6 +295,7 @@ export async function run({ flags }) {
   try {
     const target = options(flags);
     const { host, user, app } = target;
+    const deepRoute = deepRouteOption(flags['deep-route']);
     let { image } = target;
     const dir = `/srv/${app}`;
     const candidate = `${dir}/releases/candidate`;
@@ -369,7 +425,7 @@ if [ -f ${dir}/owner.json ]; then printf 'OWNER=%s\\n' "$(cat ${dir}/owner.json)
     const oldDns = previous?.domain && previous.domain !== domain ? previous : null;
     if (active || oldDns || flags['approve-plan'] !== undefined) {
       const plan = {
-        account: user, host, resources: { app, containers: active.split(' ').filter(Boolean), image, imageId, domain, oldDns,
+        account: user, host, resources: { app, containers: active.split(' ').filter(Boolean), image, imageId, domain, oldDns, ...(deepRoute ? { deepRoute } : {}),
           dns: record ? { zone: record.zone, rr: record.rr, type: record.type, recordId: record.existing ?? null } : null },
         impact: [active && '替换现有容器，运行中的服务可能短暂中断。',
           oldDns && '清理旧域名登记及符合条件的自建解析。'].filter(Boolean).join(' '),
@@ -523,10 +579,13 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
     }
 
     let dnsReady = true;
+    let httpsCheck = {};
     if (domain) {
       const resolver = new Resolver({ timeout: 2000, tries: 1 });
+      const type = isIP(host) === 6 ? 'AAAA' : 'A';
       dnsReady = Boolean(await poll(180, async () => {
-        const addresses = await (isIP(host) === 6 ? resolver.resolve6(domain) : resolver.resolve4(domain));
+        const addresses = await resolveDoh(domain, type).catch(() =>
+          type === 'AAAA' ? resolver.resolve6(domain) : resolver.resolve4(domain));
         return addresses.some(address => sameIP(address, host));
       }));
       if (dnsReady) progress(`解析已生效 ${host}`);
@@ -534,36 +593,23 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
         result.warnings.push('等待 DNS 解析超时。');
         progress('警告：等待 DNS 解析超时。');
       }
-      // 保留最后一次观测到的状态码，验收失败时用它给出可诊断的提示。
-      let lastHttps = null;
       const https = await poll(300, async remaining => {
-        const budget = Math.min(10_000, remaining);
-        const response = await local('curl', ['-q', '--noproxy', '*', '-sI', '-m', String(budget / 1000),
-          '-o', '/dev/null', '-w', '%{http_code} %{remote_ip}', `https://${domain}/`], budget + 100);
-        const [code, ip] = response.split(' ');
-        lastHttps = code || lastHttps;
-        // TLS 已通但上游 5xx：Caddy 到了，应用连不上，继续等没有意义。
-        if (/^5\d\d$/.test(code) && sameIP(ip, host)) return `ERR:${code}`;
-        return good(code) && sameIP(ip, host) ? code : null;
+        const check = await probeHttps(domain, host, Math.min(10_000, remaining));
+        if (check.code || !httpsCheck.code) httpsCheck = check;
+        return check.ok || check.terminal || (!check.error && /^5\d\d$/.test(check.code));
       });
-      const httpsOk = https && !String(https).startsWith('ERR:');
-      result.checks.https = httpsOk ? https : (https ? String(https).slice(4) : lastHttps);
-      if (httpsOk) progress('证书已签发');
+      result.checks.https = httpsCheck.code ?? null;
+      if (https && httpsCheck.ok) progress('证书已签发');
     }
 
     const checks = await remote('容器验收', `
 ${guard}
 docker inspect -f 'RUNNING={{.State.Running}}
 IMAGE={{.Image}}' "${id}"
-probe() {
-  if docker exec "${id}" sh -c 'command -v curl >/dev/null 2>&1'; then
-    docker exec "${id}" curl -q --noproxy '*' -sI -m 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080$1" || true
-  else
-    out=$(docker exec "${id}" wget -q -T 10 -S -O /dev/null "http://127.0.0.1:8080$1" 2>&1 || true)
-    printf '%s' "$out" | awk '/HTTP\\//{print $2; exit}'
-  fi
-}
-printf 'ROOT=%s\\nDEEP=%s\\n' "$(probe /)" "$(probe /login)"
+id=${quote(id)}
+${containerProbe}
+printf 'ROOT=%s\\n' "$(probe /)"
+${deepRoute ? `printf 'DEEP=%s\\n' "$(probe ${quote(deepRoute)})"` : ''}
 ${domain ? '' : `
 ip=$(docker inspect -f '{{with index .NetworkSettings.Networks "p7net"}}{{.IPAddress}}{{end}}' "${id}")
 access=
@@ -579,9 +625,11 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     if (result.container.state !== 'running') failures.push('容器未运行');
     if (checks.get('IMAGE') !== remoteImageId) failures.push('容器镜像与本次发布不一致');
     if (!good(result.checks.root)) failures.push(`首页检查未通过（${result.checks.root || '无响应'}）`);
-    if (!good(result.checks.deep)) failures.push(`深路由检查未通过（${result.checks.deep || '无响应'}）`);
+    if (deepRoute && !good(result.checks.deep)) failures.push(`深路由 ${deepRoute} 检查未通过（${result.checks.deep || '无响应'}）`);
     if (domain && !dnsReady) failures.push('解析未生效');
-    if (domain && !good(result.checks.https)) failures.push(`HTTPS 未通过（${result.checks.https || '无响应'}）`);
+    if (domain && !httpsCheck.ok) {
+      failures.push(`HTTPS 检查未通过（状态码 ${result.checks.https || '无响应'}，remote_ip ${httpsCheck.ip || '无'}，已按 --resolve 固定到目标机${httpsCheck.error ? '，' + httpsCheck.error : ''}）`);
+    }
     if (!domain && !good(checks.get('IP_HTTP'))) failures.push(`直连检查未通过（${checks.get('IP_HTTP') || '无响应'}）`);
     if (failures.length) {
       const https = String(result.checks.https ?? checks.get('IP_HTTP') ?? '');

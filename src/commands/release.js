@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { candidateCheck, candidateHint } from './deploy.js';
+import { candidateCheck, candidateHint, containerProbe, deepRouteOption } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
 import { readHosts, updateHosts } from '../hosts.js';
 import { local } from '../image.js';
@@ -47,10 +47,8 @@ async function pruneLocal(app, keep, flags, result) {
       metadata.set(imageId, JSON.parse(await local('docker', ['image', 'inspect', '-f', '{{json .}}', imageId])));
     }
     const info = metadata.get(imageId);
-    const label = info.Config?.Labels?.['p7deploy.app'];
-    const fallback = /^rel-[\w.-]+$|^[a-z]+-[0-9a-f]{8}$/.test(tag) && appName.test(repository);
-    const owner = appName.test(label ?? '') ? label : fallback ? repository : null;
-    if (!owner || (app && app !== owner)) continue;
+    const owner = info.Config?.Labels?.['p7deploy.app'];
+    if (typeof owner !== 'string' || !appName.test(owner) || (app && app !== owner)) continue;
     const ref = tag === '<none>' || repository === '<none>' ? imageId : repository + ':' + tag;
     if (!groups.has(owner)) groups.set(owner, new Map());
     const images = groups.get(owner);
@@ -233,19 +231,13 @@ fi
 step=38
 id=$("${'$'}{compose[@]}" ps -q "$app")
 [ "$(docker inspect -f '{{.State.Running}} {{.Image}}' "$id")" = "true $expected" ]
-probe() {
-  local url="http://127.0.0.1:8080$1" out
-  if docker exec "$id" sh -c 'command -v curl >/dev/null 2>&1'; then
-    docker exec "$id" curl -q --noproxy '*' -sI -m 10 -o /dev/null -w '%{http_code}' "$url"
-  else
-    out=$(docker exec "$id" wget -q -T 10 -S -O /dev/null "$url" 2>&1 || true)
-    awk '/HTTP\//{print $2; exit}' <<< "$out"
-  fi
-}
-for route in / /login; do
-  code=$(probe "$route")
-  [[ "$code" =~ ^[23][0-9]{2}$ ]]
-done
+${containerProbe}
+code=$(probe /)
+[[ "$code" =~ ^[23][0-9]{2}$ ]] || exit 47
+if [ -n "$deep_route" ]; then
+  code=$(probe "$deep_route")
+  [[ "$code" =~ ^[23][0-9]{2}$ ]] || exit 48
+fi
 step=39
 tmp=$(mktemp "$releases/.current.XXXXXXXX")
 printf '%s\n' "$previous" > "$tmp"
@@ -386,11 +378,11 @@ const steps = {
   30: '读取并核对远端状态', 31: '获取主机锁', 32: '检查未提交的候选发布',
   33: '复核计划快照', 34: '核对镜像及应用 Compose 文件', 35: '重建容器',
   36: '应用并校验 Caddy 站点（失败时尝试恢复片段）', 37: '恢复 Caddy 片段',
-  38: '验收容器、镜像及 / 和 /login', 39: '提交 current',
+  38: '核对容器运行状态和镜像', 39: '提交 current',
   40: '保存待清理 DNS 记录', 41: '停止并移除容器',
   42: '撤除站点、校验及重载 Caddy（容器步骤已完成）', 43: '恢复站点片段（容器步骤已完成）',
   44: '删除应用文件（容器与站点步骤已完成）', 45: '更新远端主机清单（应用文件及 DNS 步骤已完成）',
-  46: '核对并清理发布清单'
+  46: '核对并清理发布清单', 47: '检查容器首页 /', 48: '检查容器深路由'
 };
 
 async function dnsClient(dns, warnings) {
@@ -442,11 +434,13 @@ async function dnsClient(dns, warnings) {
 }
 
 async function remoteCommand(command, target, flags, keep, result) {
+  const deepRoute = command === 'rollback' ? deepRouteOption(flags['deep-route']) : null;
   const remote = async script => {
     try {
       return await runScript(target, 'app=' + quote(target.app) + '\n' + common + script, 180_000);
     } catch (error) {
       const code = error.remoteCode;
+      if (command === 'rollback' && code === 48) fail(`步骤失败：检查容器深路由 ${deepRoute}。`);
       if (code === 32) fail(candidateHint(target), 2);
       fail(steps[code] ? '步骤失败：' + steps[code] + '。' : 'SSH 中断或远端响应失败，请核对执行进度。',
         code === 33 ? 2 : code === 37 || code === 43 ? 4 : 3);
@@ -503,7 +497,7 @@ fingerprint=$({
   if (!rollback || active || flags['approve-plan'] !== undefined) {
     const { host, app, user } = target;
     const dir = '/srv/' + app;
-    const resources = rollback ? { app, containers, from, to } : {
+    const resources = rollback ? { app, containers, from, to, ...(deepRoute ? { deepRoute } : {}) } : {
       app, containers, files: ['docker-compose.yml', 'releases', 'data', 'logs', 'dns.json'].map(name => dir + '/' + name),
       site: '/etc/caddy/sites/' + app + '.caddy', dns,
       projectEntries: ['/srv/.p7deploy/host.json', '~/.p7deploy/hosts.json']
@@ -525,7 +519,7 @@ fingerprint=$({
     result.from = from;
     result.to = to;
     try {
-      await execute(guard + rollbackScript);
+      await execute(guard + `deep_route=${quote(deepRoute ?? '')}\n` + rollbackScript);
       result.current = to;
     } catch (error) {
       const state = await remote(String.raw`if [ -f "$releases/current" ]; then printf 'CURRENT=%s\n' "$(cat "$releases/current")"; fi`)
@@ -594,7 +588,7 @@ export async function run({ flags, positional, head }) {
 // 实现说明
 // rollback 从 current 找前一版，运行中先审批。主机锁内复核快照，验收通过后原子更新 current。
 // purge 先保存 DNS 删除依据，再移除容器、撤站及删数据。对账 DNS 后更新两份主机清单。
-// prune --local 按 label 或发布 tag 认领，跳过占用镜像，另清理 buildx 缓存。
+// prune --local 按 p7deploy.app label 认领，跳过占用镜像，另清理 buildx 缓存。
 // prune --host 按发布清单保留 current 和历史窗口，保护其他发布引用的镜像。
 // 清理默认预览，执行时使用非强制删除。中断后可重做清理并重新生成批准计划。
 // 真机核对 Compose 和 Caddy 行为、探测工具、Docker 镜像引用，以及 DNS 权限和记录对账。
