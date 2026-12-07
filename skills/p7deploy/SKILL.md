@@ -26,6 +26,12 @@ description: "用 p7deploy 将本地已有或由项目构建的 Docker Web 镜�
 
 有镜像用 `--image`，没有就加 `--build`。零配置只支持静态站点和 SPA，SSR 与服务端项目要自带 Dockerfile。
 
+## 环境前置
+
+开始推进前先检查 `docker info` 能否成功并返回服务端信息，以及 `p7deploy --help` 能否显示命令列表。缺 Docker 时，按平台给出安装命令并征得用户同意后再装。macOS 已有 Homebrew 时用 `brew install --cask docker-desktop`，Windows 用 `winget install --exact --id Docker.DockerDesktop`，Ubuntu 用 `sudo apt update`、`sudo apt install docker.io` 和 `sudo systemctl enable --now docker`。其他 Linux 发行版按对应的软件包管理方式处理。Docker 已安装但检查失败时，先检查服务状态和当前账号的访问权限。缺 CLI 时，给出 `npm install -g github:protocolvii/p7deploy`（需要 Node.js 20+）。两项检查通过后再继续。
+
+在项目目录运行 `npx skills add https://github.com/protocolvii/p7deploy --skill p7deploy` 后，以安装输出为准查看所选客户端的技能目录（通用路径为 `.agents/skills/p7deploy/SKILL.md`），用 `npx skills list` 核对 `p7deploy` 并确认当前客户端能在项目中发现该技能。
+
 ## 开始前必须问清四件事
 
 1. **镜像来源**（已有本地 `linux/amd64` 镜像或当前项目构建）
