@@ -40,7 +40,7 @@ owned=
 if command -v docker >/dev/null && docker info >/dev/null 2>&1; then
   containers=$(docker ps --format '{{.Names}}')
   for container in $containers; do
-    bindings=$(docker port "$container" | awk '$1 ~ /\\/tcp$/ && $NF ~ /:(80|443)$/ {print $NF}')
+    bindings=$(docker port "$container" | awk '$1 ~ /\\/tcp$/ && $NF ~ /:(80|443)$/ {n=split($NF, a, ":"); print a[n]}')
     if [ "$container" = p7-caddy ]; then
       owned=$bindings
     elif [ -n "$bindings" ]; then
@@ -54,12 +54,9 @@ while read -r state recv send local peer process; do
     'users:(("docker-proxy",pid='*) ;;
     *) exit 20 ;;
   esac
-  # ss 和 Docker 对 IPv6 通配地址的表示不同。
-  case "$local" in
-    '*:'*) local="0.0.0.0:\${local##*:}" ;;
-    '['*']:'*) local=\${local//[\\[\\]]/} ;;
-  esac
-  if ! printf '%s\\n' "$owned" | grep -Fxq -- "$local"; then exit 20; fi
+  # 只比端口：ss 与 docker port 对通配地址的写法不同（*:80、[::]:80、0.0.0.0:80）。
+  port=\${local##*:}
+  if ! printf '%s\\n' "$owned" | grep -Fxq -- "$port"; then exit 20; fi
 done <<< "$listeners"
 if [ -n "$owned" ]; then printf 'PORTS=reused\\n'; else printf 'PORTS=free\\n'; fi
 `;
@@ -197,6 +194,10 @@ function approve(target, flags, result, resources, snapshot) {
     '--key', quote(target.key), ...(flags.mirror ? ['--mirror', quote(flags.mirror)] : []),
     ...(flags.json ? ['--json'] : []), '--approve-plan', token].join(' ');
   result.plan = { ...plan, token, approveCommand: command };
+  if (!flags.json) {
+    process.stderr.write('将变更：' + resources.join('；') + '\n');
+    process.stderr.write('影响：' + plan.impact + '\n');
+  }
   fail('请核对当前计划后执行：' + command);
 }
 
