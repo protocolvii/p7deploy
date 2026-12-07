@@ -4,7 +4,7 @@
 
 ## 凭据
 
-- `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`，STS 场景再加 `ALIBABA_CLOUD_SECURITY_TOKEN`。
+- 用户本人在终端运行 `p7deploy auth`，将 AccessKey 和可选 STS Token 写入家目录的 `~/.p7deploy/credentials.json`。工具只从该文件读取凭据。
 - 走 Node SDK：`@alicloud/ecs20140526`、`@alicloud/vpc20160428`、`@alicloud/alidns20150109`、`@alicloud/openapi-client`。
 - 最小权限按三个产品分别授权：ECS、VPC、DNS（AliDNS）。个人账号通常直接用主账号 AK，这属于已知取舍。
 

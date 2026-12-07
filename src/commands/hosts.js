@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { approveHostPlan, hostPlanToken } from '../host-plan.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { loadCredentials, requireCredentials } from '../credentials.js';
 import { readHosts, updateHosts } from '../hosts.js';
@@ -39,10 +39,6 @@ function ownedHost(hosts, target) {
     refuse('只能删除本工具创建且能在清单中唯一确认的主机。用户自己的主机请在阿里云控制台操作。');
   }
   if (!Array.isArray(host.projects)) refuse('清单里的项目记录无效，请先核对主机上的项目。');
-  if (host.projects.length) {
-    const names = host.projects.map(project => project?.app ?? project?.name ?? project).join('、');
-    refuse(`主机仍有项目（${names}），请先逐个执行 down/rm。`);
-  }
   return host;
 }
 
@@ -68,8 +64,9 @@ async function waitForInstance(describe, matches, seconds) {
 }
 
 function makePlan(host, account, instance, release) {
-  const plan = {
-    mode: 'plan', accountId: account, region: host.region, instanceId: host.instanceId,
+  return {
+    mode: 'plan', command: 'host rm', projects: host.projects,
+    retainDisks: release ? '按磁盘的随实例释放设置处理' : '保留', accountId: account, region: host.region, instanceId: host.instanceId,
     name: instance.instanceName, status: instance.status, action: release ? 'released' : 'stopped',
     impact: release
       ? '停止并释放实例，服务中断。随实例释放的系统盘及数据不可恢复。'
@@ -78,18 +75,18 @@ function makePlan(host, account, instance, release) {
       ? '释放后该实例及随实例释放的资源停止产生新费用，独立保留的资源仍可能计费。'
       : '按普通停机模式估算，实例和磁盘费用不变，公网流量费按实际用量计。'
   };
-  return { ...plan, token: createHash('sha256').update(JSON.stringify(plan)).digest('hex') };
 }
 
-function printPlan(plan, json, approved) {
-  const stream = approved ? process.stderr : process.stdout;
+function planLines(plan) {
   const action = plan.action === 'released' ? '释放' : '停止';
-  stream.write((json ? JSON.stringify(plan) : [
+  return [
     `阿里云账号 ${plan.accountId} / ${plan.region}`,
     `${action} ${plan.name}（${plan.instanceId}），当前状态 ${plan.status}`,
+    `登记项目：${plan.projects.map(project => project?.app ?? project?.name ?? project).join('、') || '无'}`,
+    `磁盘：${plan.retainDisks}`,
     plan.impact, plan.estimatedCostChange,
-    ...(approved ? [] : [`确认后加 --approve-plan ${plan.token} 或 --yes 执行。`])
-  ].join('\n')) + '\n');
+    ...(plan.projects.length ? ['仍有登记项目，请先逐个执行 down/rm，再重新查看计划。'] : [])
+  ];
 }
 
 async function removeHost(target, flags, progress) {
@@ -107,7 +104,7 @@ async function removeHost(target, flags, progress) {
 
   progress.step = '确认账号（GetCallerIdentity）';
   const account = await accountId(credentials);
-  if (String(account) !== String(host.accountId ?? '')) {
+  if (host.accountId && String(account) !== String(host.accountId)) {
     refuse('当前账号与清单中记录的创建账号不一致，请核对凭据和清单。');
   }
   progress.step = '查询实例（DescribeInstances）';
@@ -117,13 +114,13 @@ async function removeHost(target, flags, progress) {
   }
 
   const plan = makePlan(host, account, instance, release);
-  const approved = flags['approve-plan'] !== undefined ? flags['approve-plan'] === plan.token : flags.yes === true;
-  printPlan(plan, flags.json, approved);
-  if (!approved) {
-    if (flags['approve-plan'] !== undefined) refuse('批准令牌与当前计划不一致，请核对新计划后重试。');
-    process.exitCode = 2;
-    return;
-  }
+  const command = `p7deploy host rm ${host.instanceId} ${release ? '--released' : '--stopped'}`;
+  if (!approveHostPlan(plan, flags, command, planLines(plan))) {
+      // 只输出计划：需要用户确认后带令牌重跑。
+      process.exitCode = 2;
+      return;
+    }
+  if (host.projects.length) refuse('主机仍有登记项目，请先逐个执行 down/rm，再重新查看计划。');
 
   progress.step = '锁定本地主机清单';
   try {
@@ -133,7 +130,7 @@ async function removeHost(target, flags, progress) {
 
       progress.step = '重新核对实例（DescribeInstances）';
       const latest = await describe();
-      if (!latest || latest.regionId !== host.region || makePlan(host, account, latest, release).token !== plan.token) {
+      if (!latest || latest.regionId !== host.region || hostPlanToken(makePlan(host, account, latest, release)) !== hostPlanToken(plan)) {
         refuse('实例状态或名称已变化，请重新生成计划。');
       }
       if (release) {
@@ -184,7 +181,7 @@ export async function run({ flags, positional: [action, target, ...rest] }) {
       return;
     }
 
-    if (!target || rest.length || (flags.stopped && flags.released) || flags['approve-plan'] === true) {
+    if (!target || rest.length || (flags.stopped && flags.released)) {
       refuse('用法：p7deploy host rm <name|id> [--stopped | --released] [--yes] [--approve-plan <token>] [--json]');
     }
     await removeHost(target, flags, progress);

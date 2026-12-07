@@ -4,7 +4,7 @@ import { createClients, describeError, buildRequest, ecsPkg } from '../providers
 function askHidden(prompt) {
   return new Promise((resolve, reject) => {
     if (!process.stdin.isTTY) {
-      reject(new Error('需要在交互终端里运行。请不要由 agent 代跑，自己在终端执行 p7deploy auth。'));
+      reject(new Error('请由用户本人在交互终端运行 p7deploy auth。'));
       return;
     }
     process.stderr.write(prompt);
@@ -39,19 +39,6 @@ function askHidden(prompt) {
   });
 }
 
-function askVisible(prompt) {
-  return new Promise((resolve, reject) => {
-    process.stderr.write(prompt);
-    process.stdin.resume();
-    process.stdin.setEncoding('utf8');
-    process.stdin.once('data', data => {
-      process.stdin.pause();
-      resolve(String(data).trim());
-    });
-    process.stdin.once('end', () => reject(new Error('输入被中断。')));
-  });
-}
-
 export async function run({ flags, positional }) {
   if (positional.length) {
     process.stderr.write('p7deploy auth 不接受位置参数。\n');
@@ -60,13 +47,12 @@ export async function run({ flags, positional }) {
 
   if (!process.stdin.isTTY) {
     process.stderr.write(
-      'p7deploy auth 需要在交互终端里运行，不要由 agent 代跑。\n' +
-      '也可以改用环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET。\n'
+      '请由用户本人在交互终端运行 p7deploy auth。\n'
     );
     process.exit(2);
   }
 
-  const accessKeyId = await askVisible('AccessKey ID: ');
+  const accessKeyId = await askHidden('AccessKey ID（输入不回显）: ');
   const accessKeySecret = await askHidden('AccessKey Secret（输入不回显）: ');
   const securityToken = await askHidden('STS Token（没有就直接回车）: ');
 

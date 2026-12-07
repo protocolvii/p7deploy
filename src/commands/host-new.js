@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { access, mkdir, readFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -7,6 +7,7 @@ import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import openapi from '@alicloud/openapi-client';
+import { approveHostPlan } from '../host-plan.js';
 import { updateHosts } from '../hosts.js';
 import { loadCredentials, requireCredentials } from '../credentials.js';
 import { buildRequest, createClients, describeError, ecsPkg, vpcPkg } from '../providers/aliyun/client.js';
@@ -57,8 +58,8 @@ function errorDetail(error) {
   const detail = describeError(error);
   return {
     code: detail.code,
-    message: error.hint ? detail.message : '操作失败。',
-    hint: error.hint || detail.hint || '检查阿里云控制台中的资源状态及当前凭据的权限。'
+    message: error.hint || error.code === 'PlanMismatch' ? detail.message : '操作失败。',
+    hint: error.hint || detail.hint || (error.code === 'PlanMismatch' ? '使用重新生成的确认命令。' : '检查阿里云控制台中的资源状态及当前凭据的权限。')
   };
 }
 
@@ -262,14 +263,14 @@ async function checkKey(remote, localExists) {
   }
 }
 
-async function ensureKey(ecs, remote, localExists) {
+async function ensureKey(ecs, remote, localExists, plannedPublicKey) {
   await checkKey(remote, localExists);
   if (remote) return;
   if (!localExists) {
     await mkdir(dirname(KEY_FILE), { recursive: true, mode: 0o700 });
     await sshKeygen('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', KEY_FILE], { timeout: 10000 });
   }
-  const publicKeyBody = (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
+  const publicKeyBody = plannedPublicKey ?? (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
   try {
     await ecs('ImportKeyPair', { keyPairName: KEY_NAME, publicKeyBody });
   } catch (error) {
@@ -348,8 +349,9 @@ async function ensureNetwork(ecs, vpc, zone, found, ports) {
 }
 
 async function launch(ecs, params) {
-  const existing = await findInstance(ecs, params.instanceName);
-  if (existing) return { id: existing.instanceId, reused: true };
+  if (await findInstance(ecs, params.instanceName)) {
+    fail('InstanceChanged', '同名实例已出现。', '请重新查看计划。');
+  }
   const request = { ...params, clientToken: randomUUID() };
   let body;
   try {
@@ -393,25 +395,19 @@ async function waitForSsh(ip, id) {
     `请核对实例 ${id} 的安全组和 SSH 服务（公网 IP ${ip}）。`);
 }
 
-function printPlan(plan, json, execute) {
-  const stream = execute ? process.stderr : process.stdout;
-  if (json) {
-    stream.write(JSON.stringify(plan, null, execute ? 0 : 2) + '\n');
-    return;
-  }
-  const lines = [
+function planLines(plan) {
+  return [
     `阿里云账号 ${plan.accountId} / ${plan.region} / ${plan.zone}`,
-    ...plan.resources.map(item => `${item.id ? '复用' : '新建'} ${item.description}${item.id ? '（' + item.id + '）' : ''}`),
+    ...plan.resources.map(item => `${item.id ? '复用' : plan.reused ? '未登记' : '新建'} ${item.description}${item.id ? '（' + item.id + '）' : ''}`),
     `规格 ${plan.instanceType}${plan.cpu && plan.memoryGiB ? '（' + plan.cpu + ' vCPU / ' + plan.memoryGiB + ' GiB）' : ''}，镜像 ${plan.image}`,
-    `公网带宽 ${plan.bandwidth} Mbps（${plan.charge === 'bandwidth' ? '固定带宽，按带宽包月' : '按流量计费，只按实际出流量付费'}）`,
+    `公网带宽 ${plan.bandwidth} Mbps（${plan.charge}）`,
     plan.impact,
     plan.price.amount != null
       ? `预估费用 ${plan.price.amount} ${plan.price.currency}/小时`
       : plan.price.estimate,
-    ...(plan.price.error ? [`${plan.price.error.code} — ${plan.price.error.hint}`] : []),
-    ...(execute ? [] : ['确认后加 --yes 执行'])
+    ...(plan.systemDisk ? [`系统盘 ${plan.systemDisk.category} / ${plan.systemDisk.size} GiB`] : []),
+    ...(plan.price.error ? [`${plan.price.error.code} — ${plan.price.error.hint}`] : [])
   ];
-  stream.write(lines.join('\n') + '\n');
 }
 
 export async function run({ flags }) {
@@ -423,7 +419,7 @@ export async function run({ flags }) {
     const vpc = caller(clients.vpc, vpcPkg, settings.region);
     const [account, existing] = await Promise.all([accountId(credentials), findInstance(ecs, settings.name)]);
     const found = {};
-    let localExists, ports, image, type;
+    let localExists, ports, image, type, localPublicKey;
     let zone = existing?.zoneId || settings.zone;
     if (!zone) {
       const picked = await chooseZone(ecs, settings.spec);
@@ -434,6 +430,7 @@ export async function run({ flags }) {
     if (!existing) {
       [found.vpc, found.key, localExists] = await Promise.all([queries.vpc(), findKey(ecs), keyExists()]);
       await checkKey(found.key, localExists);
+      if (localExists) localPublicKey = (await readFile(KEY_FILE + '.pub', 'utf8')).trim();
       if (found.vpc) {
         [found.vswitch, found.group] = await Promise.all([
           queries.vswitch(found.vpc.vpcId), queries.group(found.vpc.vpcId)
@@ -441,7 +438,7 @@ export async function run({ flags }) {
       }
       ports = await missingPorts(ecs, found.group);
       image = await chooseImage(ecs);
-      if (!type) type = await chooseType(ecs, zone, SPEC_MEMORY.get(settings.spec));
+      if (!type) type = await chooseType(ecs, zone, settings.spec);
       if (!type) fail('NoAvailableType', '所选可用区没有合适规格。', '换 --zone，或改用 --spec medium。');
     }
 
@@ -453,10 +450,11 @@ export async function run({ flags }) {
       internetMaxBandwidthOut: settings.bandwidth, systemDisk: DISK
     };
     const plan = {
-      mode: 'plan', nextStep: flags.yes ? undefined : '确认后加 --yes 执行', accountId: account, region: settings.region, zone, instanceType,
+      mode: 'plan', command: 'host new', spec: settings.spec, systemDisk: existing ? undefined : DISK, accountId: account, region: settings.region, zone, instanceType,
       cpu: type?.cpuCoreCount ?? existing?.cpu, memoryGiB: type?.memorySize ?? (existing?.memory ? existing.memory / 1024 : undefined),
       image: image ? `${image.imageName}（${imageId}）` : imageId,
-      bandwidth, resources: [],
+      bandwidth, reused: Boolean(existing),
+      charge: existing?.internetChargeType ?? (existing ? '计费方式未知' : '按流量计费'), resources: [],
       impact: existing ? '复用实例，新增费用为零。'
         : '新实例和系统盘按量计费，公网按流量计费（只按实际出流量收费）。',
       price: existing ? { amount: 0, currency: 'CNY', unit: 'hour' } : await quote(ecs, priceParams)
@@ -466,17 +464,28 @@ export async function run({ flags }) {
         { description: 'VPC p7-default ' + (found.vpc?.cidrBlock || '192.168.0.0/16'), id: found.vpc?.vpcId },
         { description: `交换机 p7-default-${zone} ${found.vswitch?.cidrBlock || '192.168.0.0/24'}`, id: found.vswitch?.vSwitchId },
         { description: `安全组 p7-default${ports.length ? '，新增公网 TCP 放行 ' + ports.join('/') : ''}`, id: found.group?.securityGroupId },
-        { description: `密钥对 p7-deploy${localExists ? '' : '，生成本地 SSH 密钥'}`, id: found.key?.keyPairName }
+        { description: `密钥对 p7-deploy${localExists ? '' : '，生成本地 SSH 密钥'}`, id: found.key?.keyPairName, fingerprint: found.key?.keyPairFingerPrint, localKeyHash: localPublicKey ? createHash('sha256').update(localPublicKey).digest('hex') : undefined }
+      );
+    } else {
+      plan.resources.push(
+        { description: 'VPC', id: existing.vpcAttributes?.vpcId },
+        { description: '交换机', id: existing.vpcAttributes?.vSwitchId },
+        { description: '安全组', id: existing.securityGroupIds?.securityGroupId?.slice().sort().join(', ') },
+        { description: '密钥对', id: existing.keyPairName }
       );
     }
     plan.resources.push({ description: '实例 ' + settings.name, id: existing?.instanceId });
-    printPlan(plan, flags.json, flags.yes);
-    if (!flags.yes) return;
+    const command = `p7deploy host new --region ${settings.region}${settings.zone ? ` --zone ${settings.zone}` : ''} --name ${settings.name} --spec ${settings.spec}`;
+    if (!approveHostPlan(plan, flags, command, planLines(plan))) {
+      // 只输出计划：需要用户确认后带令牌重跑。
+      process.exitCode = 2;
+      return;
+    }
 
     let result = existing && { id: existing.instanceId, reused: true };
     if (!result) {
       const network = await ensureNetwork(ecs, vpc, zone, found, ports);
-      await ensureKey(ecs, found.key, localExists);
+      await ensureKey(ecs, found.key, localExists, localPublicKey);
       result = await launch(ecs, {
         ...priceParams, ...network, ...BILLING, instanceName: settings.name, keyPairName: KEY_NAME,
         amount: 1, deletionProtection: true

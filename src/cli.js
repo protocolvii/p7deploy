@@ -3,7 +3,7 @@ const PROVIDERS = ['aliyun'];
 const COMMANDS = [
   ['auth', '保存云厂商凭据（交互输入，不落 shell history）'],
   ['scan', '只读侦察：域名 / 主机 / 网络 / 安全组 / keypair'],
-  ['host new', '新建主机（先出 plan，--yes 才执行）'],
+  ['host new', '新建主机（先出 plan，--approve-plan 确认后执行）'],
   ['host ls', '列出已知主机'],
   ['host rm <name|id>', '删除主机（--stopped 保盘 / --released 释放）'],
   ['bootstrap', '初始化目标机：网络、docker、caddy'],
@@ -35,7 +35,7 @@ const IMPLEMENTED = {
 const PARAMS = {
   auth: ['--provider <aliyun>', '（AccessKey 交互输入，不接受命令行参数）'],
   scan: ['--region <id>', '--json'],
-  'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--yes', '--json'],
+  'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--approve-plan <token>', '--yes', '--json'],
   'host ls': ['--json'],
   'host rm': ['<name|id>', '--stopped', '--released', '--yes', '--approve-plan <token>', '--json'],
   bootstrap: ['--host <ip>', '--mirror <url 或 prefix:url>', '--json'],

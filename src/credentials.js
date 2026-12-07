@@ -6,10 +6,6 @@ export const CRED_DIR = path.join(os.homedir(), '.p7deploy');
 export const CRED_FILE = path.join(CRED_DIR, 'credentials.json');
 
 export async function loadCredentials() {
-  const { ALIBABA_CLOUD_ACCESS_KEY_ID: id, ALIBABA_CLOUD_ACCESS_KEY_SECRET: secret } = process.env;
-  if (id && secret) {
-    return { accessKeyId: id, accessKeySecret: secret, securityToken: process.env.ALIBABA_CLOUD_SECURITY_TOKEN, source: 'env' };
-  }
   try {
     const raw = await readFile(CRED_FILE, 'utf8');
     const parsed = JSON.parse(raw);
@@ -34,8 +30,7 @@ export function requireCredentials(credentials) {
   process.stderr.write(
     [
       '没有可用的阿里云凭据。',
-      '  p7deploy auth   在终端里交互输入 AccessKey（不会回显）',
-      '或者设置环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET。',
+      '请由用户本人运行 p7deploy auth。',
       ''
     ].join('\n')
   );
