@@ -43,7 +43,7 @@ function newInstanceName() {
 }
 
 function options(flags) {
-  const { region = 'cn-shanghai', zone, name = newInstanceName(), spec = 'medium' } = flags;
+  const { region = 'cn-shanghai', zone, name = newInstanceName(), spec = 'small' } = flags;
   if ((flags.plan !== undefined && flags.plan !== true) ||
       (flags.yes !== undefined && flags.yes !== true) || (flags.plan && flags.yes)) {
     fail('InvalidOptions', '确认选项不正确。', '请单独使用 --plan 或 --yes，选项后无需填写值。');
