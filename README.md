@@ -52,6 +52,8 @@ p7deploy --help
 2. **主机**。用你已有的 ECS，还是新开一台。如果有现成主机，告诉助手它的公网 IP，也就是这台机器在互联网上的数字地址。
 3. **域名**。用你指定的网址（例如 `shop.example.com`）、由工具在已有主域下选一个新网址，还是先只在服务器上检查应用。
 
+从零开始时，助手用一条 `p7deploy host new --bootstrap` 命令生成创建和初始化的合并计划。你只需确认一次，助手就能开机、装 Docker、开放 80/443 并启动反向代理。初始化只可能产生下载流量费用。拿到公网 IP 后，你也可以运行 `p7deploy status --host <ip>` 查看准备进度。
+
 发布完成后，打开助手给你的 HTTPS 地址，确认首页和一个应用内页面（例如登录页）能正常显示。
 
 ## 常见问题
@@ -80,12 +82,12 @@ p7deploy --help
 | --- | --- | --- |
 | `auth` | 由用户本人在终端录入阿里云凭据 | `p7deploy auth` |
 | `scan` | 只读查询云上的主机、域名和网络资源 | `p7deploy scan` |
-| `host new` | 生成创建主机的计划 | `p7deploy host new` |
+| `host new` | 生成创建主机的计划，可加 `--bootstrap`，一次确认后创建并初始化 | `p7deploy host new --bootstrap` |
 | `host ls` | 查看本地已登记的主机 | `p7deploy host ls` |
 | `host rm` | 为工具创建并登记的主机生成停机计划，释放实例用 `--released` | `p7deploy host rm p7-web` |
 | `bootstrap` | 检查主机，需要变更时确认一次计划，再准备 Docker、网络和 Caddy（反向代理） | `p7deploy bootstrap --host 203.0.113.10` |
 | `deploy` | 构建或复用本地镜像，上传并验收 | `p7deploy deploy --host 203.0.113.10 --app shop --build` |
-| `status` | 查看应用当前部署状态 | `p7deploy status --host 203.0.113.10 --app shop` |
+| `status` | 查看主机就绪情况和应用列表，带 `--app` 时查看指定应用 | `p7deploy status --host 203.0.113.10` 或 `p7deploy status --host 203.0.113.10 --app shop` |
 | `rollback` | 回到上一个已通过验收并记录的版本 | `p7deploy rollback --host 203.0.113.10 --app shop` |
 | `stop` | 暂停应用 | `p7deploy stop --host 203.0.113.10 --app shop` |
 | `start` | 恢复应用运行 | `p7deploy start --host 203.0.113.10 --app shop` |

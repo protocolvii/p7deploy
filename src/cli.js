@@ -8,7 +8,7 @@ const COMMANDS = [
   ['host rm <name|id>', '删除主机（--stopped 保盘 / --released 释放）'],
   ['bootstrap', '检查目标机，确认计划后初始化 Docker、网络和 Caddy'],
   ['deploy', '上传镜像 + 起容器 + 配站点 + 验收'],
-  ['status', '当前部署状态'],
+  ['status', '查看主机或应用的当前状态'],
   ['rollback', '回到上一个已提交的发布'],
   ['stop', '暂停运行'],
   ['start', '恢复运行'],
@@ -35,13 +35,13 @@ const IMPLEMENTED = {
 const PARAMS = {
   auth: ['--provider <aliyun>', '（AccessKey 交互输入，不接受命令行参数）'],
   scan: ['--region <id>', '--json'],
-  'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--approve-plan <token>', '--yes', '--json'],
+  'host new': ['--region <id>', '--zone <id>', '--name <name>', '--spec small|medium|large', '--bootstrap', '--approve-plan <token>', '--yes', '--json'],
   'host ls': ['--json'],
   'host rm': ['<name|id>', '--stopped', '--released', '--force', '--yes', '--approve-plan <token>', '--json'],
   bootstrap: ['--host <ip>', '--user <name>', '--key <path>', '--mirror <url 或 prefix:url>', '--approve-plan <token>', '--json'],
   deploy: ['--host <ip>', '--image <ref> | --build', '--dockerfile <path>', '--context <dir>', '--tag <tag>', '--env <name>', '--build-timeout <seconds>', '--app <name>', '--domain <fqdn>', '--base-domain <zone>',
     '--no-dns', '--deep-route <path>', '--approve-plan <token>', '--forget-candidate', '--force', '--json'],
-  status: ['--host <ip>', '--app <name>', '--json'],
+  status: ['--host <ip>', '[--app <name>]', '--json'],
   rollback: ['--host <ip>', '--app <name>', '--deep-route <path>', '--approve-plan <token>', '--json'],
   stop: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
   start: ['--host <ip>', '--app <name>', '--json'],
@@ -91,7 +91,7 @@ function commandHelp(name) {
 
 function parse(argv) {
   const flags = Object.create(null);
-  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate', 'force', 'build']);
+  const switches = new Set(['json', 'yes', 'stopped', 'released', 'purge', 'local', 'apply', 'forget-candidate', 'force', 'build', 'bootstrap']);
   const positional = [];
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];

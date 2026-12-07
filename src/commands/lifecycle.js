@@ -17,7 +17,10 @@ function fail(message, exitCode = 3) {
 
 function options(command, flags) {
   const { host, app, user = 'root', key = '~/.ssh/p7deploy_ed25519' } = flags;
-  if (typeof app !== 'string' || !/^[a-z0-9-]{2,40}$/.test(app)) fail('--app 必须为 2–40 个小写字母、数字或连字符。', 2);
+  if (!(command === 'status' && app === undefined) &&
+      (typeof app !== 'string' || !/^[a-z0-9-]{2,40}$/.test(app))) {
+    fail('--app 必须为 2–40 个小写字母、数字或连字符。', 2);
+  }
   if (typeof host !== 'string' || !isIP(host) || host.includes('%')) fail('--host 必须提供目标机 IP。', 2);
   if (typeof user !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_.-]*$/.test(user)) fail('--user 无效。', 2);
   if (typeof key !== 'string' || !key) fail('--key 缺少路径。', 2);
@@ -217,7 +220,144 @@ printf 'DONE=yes\\n'
 `;
 }
 
+const hostInspection = String.raw`
+python3 - <<'PY'
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+def probe(*args):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=5)
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+def read(path):
+    try:
+        return path.read_text().strip()
+    except (OSError, UnicodeError):
+        return ''
+
+docker = dict(installed=shutil.which('docker') is not None, version=None, available=False)
+caddy = dict(running=None)
+ports = {}
+containers = []
+if docker['installed']:
+    docker['version'] = probe('docker', '--version')
+    rows = probe('docker', 'ps', '-a', '--format', '{{json .}}')
+    if rows is not None:
+        docker['available'] = True
+        containers = [json.loads(row) for row in rows.splitlines()]
+        caddy['running'] = any(row['Names'] == 'p7-caddy' and row['State'] == 'running'
+                               for row in containers)
+
+for port in (80, 443):
+    ports[port] = {}
+    for protocol, option in (('tcp', '-ltnH'), ('udp', '-lunH')):
+        listeners = probe('ss', option, 'sport', '=', ':' + str(port))
+        published = any(
+            row['State'] in ('running', 'restarting', 'paused') and
+            re.search(r':' + str(port) + r'->\d+/' + protocol + r'(?:,|$)', row['Ports'])
+            for row in containers
+        )
+        ports[port][protocol] = True if published else (None if listeners is None else bool(listeners))
+
+apps = []
+for directory in sorted(Path('/srv').glob('*')):
+    app = directory.name
+    if not re.fullmatch(r'[a-z0-9-]{2,40}', app) or not (directory / 'owner.json').is_file():
+        continue
+    releases = directory / 'releases'
+    release = read(releases / 'current')
+    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', release):
+        release = None
+    deploying = (releases / 'candidate').is_file()
+    if not release and not deploying:
+        continue
+    domain = None
+    if release:
+        site = read(releases / release / 'site.caddy').splitlines()
+        if len(site) > 1:
+            match = re.fullmatch(r'([a-z0-9-]+(?:\.[a-z0-9-]+)+) \{', site[1])
+            if match:
+                domain = match[1]
+    project = app if app[0].isalnum() else 'p7_' + app
+    matches = [row for row in containers
+               if 'com.docker.compose.project=' + project in row['Labels'].split(',')]
+    if not matches:
+        matches = [row for row in containers if row['Names'] == app]
+    apps.append(dict(app=app, release=release, domain=domain, deploying=deploying,
+                     containers=([dict(name=row['Names'], state=row['State']) for row in matches]
+                                 if docker['available'] else None)))
+
+print('HOST_STATUS=' + json.dumps(dict(docker=docker, caddy=caddy, ports=ports, apps=apps)))
+PY
+`;
+
+async function hostStatus(flags) {
+  const result = {
+    host: typeof flags.host === 'string' ? flags.host : null, ssh: { reachable: null },
+    docker: { installed: null, version: null, available: null }, caddy: { running: null },
+    ports: { 80: { tcp: null, udp: null }, 443: { tcp: null, udp: null } }, apps: [],
+    state: null, message: null
+  };
+  try {
+    const target = options('status', flags);
+    const fields = await runScript(target, hostInspection, 45_000).catch(error => {
+      if (error.remoteCode === 255) {
+        if (error.hostKeyChanged) result.ssh.keyChanged = true;
+        return null;
+      }
+      result.ssh.reachable = typeof error.remoteCode === 'number' ? true : null;
+      fail('无法读取主机状态。');
+    });
+    result.ssh.reachable = fields !== null;
+    if (fields) {
+      const snapshot = fields.get('HOST_STATUS');
+      if (!snapshot) fail('未收到主机状态。');
+      Object.assign(result, JSON.parse(snapshot));
+    }
+    const { ssh, docker, caddy, apps } = result;
+    [result.state, result.message] = !ssh.reachable
+      ? ['ssh_unreachable', ssh.keyChanged
+        ? `SSH 不可达：主机指纹与本地记录不一致（公网 IP 可能被回收再分配），运行 ssh-keygen -R ${result.host} 后重试`
+        : 'SSH 不可达']
+      : !docker.installed ? ['docker_missing', 'Docker 未安装']
+      : !docker.available ? ['docker_unavailable', 'Docker 已安装，服务暂不可用']
+      : !caddy.running ? ['caddy_not_running', 'Docker 已装但 Caddy 未运行']
+      : apps.some(app => app.deploying) ? ['deploying', '有待提交的部署']
+      : apps.length ? ['ready', '已就绪'] : ['ready', '已就绪，无应用'];
+  } catch (error) {
+    process.exitCode = error.exitCode || 3;
+    result.error = { message: error.message };
+  }
+  if (flags.json) {
+    process.stdout.write(JSON.stringify(result) + '\n');
+  } else if (result.error) {
+    process.stderr.write(result.error.message + '\n');
+  } else {
+    const describe = (value, yes, no) => value === null ? '未知' : value ? yes : no;
+    const lines = [
+      `主机 ${result.host}　SSH ${describe(result.ssh.reachable, '可达', '不可达')}`,
+      `Docker ${result.docker.version ?? describe(result.docker.installed, '版本未知', '未安装')}`,
+      `p7-caddy ${describe(result.caddy.running, '运行中', '未运行')}`,
+      ...Object.entries(result.ports).map(([port, { tcp, udp }]) =>
+        `${port} TCP ${describe(tcp, '占用', '空闲')}　UDP ${describe(udp, '占用', '空闲')}`),
+      ...result.apps.map(({ app, release, domain, containers, deploying }) => {
+        const states = containers?.map(({ name, state }) => `${name} (${state})`).join('、');
+        return `${app}　版本 ${release ?? '无'}　域名 ${domain ?? '无'}　容器 ${states || (containers ? '无' : '未知')}${deploying ? '　待提交' : ''}`;
+      }),
+      result.message
+    ];
+    process.stdout.write(lines.join('\n') + '\n');
+  }
+}
+
 export async function run({ flags, head: command }) {
+  if (command === 'status' && flags.app === undefined) return hostStatus(flags);
   const result = {
     host: typeof flags.host === 'string' ? flags.host : null,
     app: typeof flags.app === 'string' ? flags.app : null,

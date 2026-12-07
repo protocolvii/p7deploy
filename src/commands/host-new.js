@@ -8,6 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import openapi from '@alicloud/openapi-client';
 import { approveHostPlan, hostPlanToken } from '../host-plan.js';
+import { bootstrapResources, run as bootstrap } from './bootstrap.js';
 import { runScript } from '../ssh.js';
 import { updateHosts } from '../hosts.js';
 import { loadCredentials, requireCredentials } from '../credentials.js';
@@ -449,6 +450,20 @@ async function ready(ecs, id) {
 async function waitForSsh(ip, id) {
   await poll(60, remaining => probe(ip, remaining), 'SshTimeout',
     `请核对实例 ${id} 的安全组和 SSH 服务（公网 IP ${ip}）。`);
+  // 端口通了不等于能登录：云初始化写 authorized_keys 可能还要几十秒。
+  await poll(150, async () => {
+    try {
+      await runScript({ host: ip, user: 'root', key: KEY_FILE }, "printf 'SSH_OK=yes\\n'", 15_000);
+      return true;
+    } catch (error) {
+      if (error.hostKeyChanged) {
+        fail('SshHostKeyChanged', '实例的 SSH 指纹与本地记录不一致（公网 IP 常被回收再分配）。',
+          `先运行 ssh-keygen -R ${ip}，然后运行 p7deploy bootstrap --host ${ip} 继续初始化。`);
+      }
+      return false;
+    }
+  }, 'SshAuthTimeout',
+    `实例 ${id} 的 22 端口已通但登录失败。请核对密钥对与安全组，稍后运行 p7deploy bootstrap --host ${ip} 继续初始化。`);
 }
 
 function planLines(plan) {
@@ -484,6 +499,9 @@ export async function run({ flags }) {
       } while (await findInstance(ecs, settings.name));
     }
     const existing = flags.name === undefined ? undefined : instance;
+    const bootstrapPlan = flags.bootstrap && !existing ? bootstrapResources() : null;
+    const reuseNotice = '复用现有主机，已忽略 --bootstrap。';
+    if (flags.bootstrap && existing) process.stderr.write(reuseNotice + '\n');
     const found = {};
     const localKeyChange = existing ? undefined : await prepareLocalKey();
     let ports, image, type;
@@ -546,7 +564,11 @@ export async function run({ flags }) {
       );
     }
     plan.resources.push({ description: '实例 ' + settings.name, id: existing?.instanceId });
-    const command = `p7deploy host new --region ${settings.region}${settings.zone ? ` --zone ${settings.zone}` : ''} --name ${settings.name} --spec ${settings.spec}`;
+    if (bootstrapPlan) {
+      plan.resources.push(...bootstrapPlan.map(description => ({ description, change: '初始化' })));
+      plan.impact += ' 包含初始化新主机（装 Docker、开 80/443、启反向代理）。初始化不额外收费，只可能产生下载流量。';
+    }
+    const command = `p7deploy host new --region ${settings.region}${settings.zone ? ` --zone ${settings.zone}` : ''} --name ${settings.name} --spec ${settings.spec}${bootstrapPlan ? ' --bootstrap' : ''}`;
     let approvalFlags = flags;
     if (!existing && !localKeyChange && flags['approve-plan']) {
       // 首次计划已完成本地密钥准备，确认时只允许这一条资源显示发生变化。
@@ -571,6 +593,7 @@ export async function run({ flags }) {
 
     let result = existing && { id: existing.instanceId, reused: true };
     if (!result) {
+      if (bootstrapPlan) process.stderr.write('正在创建主机。\n');
       await ensureKey(ecs, found.key);
       const network = await ensureNetwork(ecs, vpc, zone, found, ports);
       result = await launch(ecs, {
@@ -579,6 +602,7 @@ export async function run({ flags }) {
       });
     }
     const ip = await ready(ecs, result.id);
+    if (bootstrapPlan) process.stderr.write(`公网 IP ${ip}，等待 SSH 就绪。\n`);
     const createdBy = !result.reused || await runScript({ host: ip, user: 'root', key: KEY_FILE }, `
 python3 - <<'PYCODE'
 import json
@@ -605,9 +629,26 @@ PYCODE
         `可重试 host new 同名补登记。${error.message}`, 4);
     }
     await waitForSsh(ip, result.id);
+    let initialization;
+    let message = `${result.reused ? '复用' : '新建'} 实例 ${result.id}，公网 IP ${ip}，TCP 22 已就绪。`;
+    if (bootstrapPlan && result.reused) process.stderr.write(reuseNotice + '\n');
+    if (bootstrapPlan && !result.reused) {
+      try {
+        initialization = await bootstrap({
+          flags: { host: ip, key: KEY_FILE, json: flags.json },
+          approvedResources: bootstrapPlan
+        });
+      } catch (error) {
+        process.stderr.write(`主机已创建但初始化未完成：${error.hint || error.message}\n`);
+        process.stderr.write(`稍后运行 p7deploy bootstrap --host ${ip} 继续初始化。\n`);
+        process.exitCode = 3;
+        initialization = { ready: false };
+      }
+      message += initialization.ready ? ' 主机初始化已完成。' : ' 主机初始化未完成。';
+    }
     process.stdout.write(flags.json
-      ? JSON.stringify({ ...result, region: settings.region, ip }) + '\n'
-      : `${result.reused ? '复用' : '新建'} 实例 ${result.id}，公网 IP ${ip}，TCP 22 已就绪。\n`);
+      ? JSON.stringify({ ...result, region: settings.region, ip, bootstrap: initialization }) + '\n'
+      : message + '\n');
   } catch (error) {
     const detail = errorDetail(error);
     process.stderr.write(flags.json

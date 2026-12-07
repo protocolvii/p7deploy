@@ -24,6 +24,8 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 `bootstrap` 自动执行只读预检。需要安装软件、准备网络或 Caddy 时，输出变更计划并以退出码 2 结束。带 `--approve-plan <token>` 重跑会重新预检，计划一致才执行。已经就绪时直接报告结果。
 
+`host new --bootstrap` 将新建主机和初始化合并为一份计划。确认后等待 SSH 就绪，再按同一份计划执行初始化。初始化没有额外资源或许可费用，下载可能产生流量。复用已有主机时忽略 `--bootstrap` 并提示。
+
 `bootstrap` 按固定的 linux/amd64 manifest digest 拉取 Caddy 镜像。Docker Hub 和 `--mirror` 指定的镜像站使用同一 digest。本机拉取并传输时也在目标机校验加载结果。创建容器前，镜像 ID 或 RepoDigests 须匹配期望 digest，启动时禁止拉取。复用已有 `p7-caddy` 容器时提示镜像来源未校验。
 
 ## 目录与归属
@@ -49,6 +51,8 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 
 验收通过后写入版本的 `committed` 标记，以原子移动更新 `current` 指针，再移除候选标记。未完成的候选在 30 分钟内阻止新的发布操作，超过 30 分钟的有效候选标记可自动清除。确认对应发布已经停止后，也可用 `deploy --forget-candidate` 查看并批准删除候选标记。此操作仅清除标记。回滚从带 `committed` 标记的历史版本中选择目标，核对容器运行状态、镜像 ID 和容器内首页。传入 `--deep-route <path>` 时额外检查该路由，容器验收通过后更新 `current`。有域名时沿用部署的公网验收规则检查目标版本的域名，DNS 与 HTTPS 分别轮询，预算各为 60 秒。公网验收失败时返回退出码 3，保留已更新的 `current`。
 
+`status --host <ip>` 只读查询 SSH 连通性、Docker 版本与服务状态、Caddy 容器状态、80/443 端口占用和应用发布记录。带 `--app` 时查询指定应用。
+
 `stop` 暂停应用，`start` 恢复运行。`down` 撤下站点并停止容器，保留恢复所需的清单与数据。`rm --purge` 删除应用数据、部署配置及符合归属条件的 DNS 记录。
 
 ## 凭据
@@ -63,12 +67,13 @@ p7deploy 将 Web 镜像发布到云主机，并验收部署结果。既可以用
 | --- | --- |
 | `auth` | 终端录入 AccessKey |
 | `scan` | `--region <id>` |
-| `host new` | `--region <id>`、`--zone <id>`、`--name <name>`、`--spec small\|medium\|large`、`--approve-plan <token>`、`--yes` |
+| `host new` | `--region <id>`、`--zone <id>`、`--name <name>`、`--spec small\|medium\|large`、`--bootstrap`、`--approve-plan <token>`、`--yes` |
 | `host ls` | 通用参数 |
 | `host rm <name\|id>` | `--stopped`、`--released`、`--force`、`--approve-plan <token>`、`--yes` |
 | `bootstrap` | `--host <ip>`、`--user <name>`、`--key <path>`、`--mirror <url 或 prefix:url>`、`--approve-plan <token>` |
 | `deploy` | `--host <ip>`、`--image <ref>` 或 `--build`、`--dockerfile <path>`、`--context <dir>`、`--tag <tag>`、`--env <name>`、`--build-timeout <seconds>`、`--app <name>`、`--domain <fqdn>`、`--base-domain <zone>`、`--no-dns`、`--deep-route <path>`、`--approve-plan <token>`、`--forget-candidate`、`--force` |
-| `status`、`start` | `--host <ip>`、`--app <name>` |
+| `status` | `--host <ip>`、可选 `--app <name>` |
+| `start` | `--host <ip>`、`--app <name>` |
 | `rollback` | `--host <ip>`、`--app <name>`、`--deep-route <path>`、`--approve-plan <token>` |
 | `stop`、`down`、`rm --purge` | `--host <ip>`、`--app <name>`、`--approve-plan <token>` |
 | `prune --local` | `--apply`、`--approve-plan <token>` |

@@ -169,12 +169,28 @@ function caller(target) {
       if (stage === '端口检查' && error.remoteCode === 20) {
         fail('目标机 80 或 443 已被其他服务占用。', '请自行处理占用端口的服务，或换一台主机。');
       }
-      const hint = error.remoteCode === 255
-        ? '请核对 SSH 登录用户、密钥、主机指纹和 TCP 22 连通性。'
-        : '请检查目标机权限和对应服务的状态后重试。';
+      const hint = error.hostKeyChanged
+        ? `目标机的 SSH 指纹与本地记录不一致（公网 IP 常被回收再分配）。先运行 ssh-keygen -R ${target.host}，再重试。`
+        : error.remoteCode === 255
+          ? '请核对 SSH 登录用户、密钥、主机指纹和 TCP 22 连通性。'
+          : '请检查目标机权限和对应服务的状态后重试。';
       fail(`${stage}${error.timedOut ? '超时' : '失败'}。`, hint, 3);
     }
   };
+}
+
+export function bootstrapResources({ dockerMissing = true, setup = new Map(), state = 'missing', cachedRef = null } = {}) {
+  const resources = dockerMissing ? ['docker.io', 'docker-compose-v2', 'docker.service'] : [];
+  if (!setup.has('NETWORK')) resources.push('新建网络 p7net');
+  if (!setup.has('SITES')) resources.push('/etc/caddy/sites');
+  if (!setup.has('DATA')) resources.push('/var/lib/caddy');
+  if (!setup.has('CONFIG')) resources.push('/etc/caddy/Caddyfile');
+  if (state === 'missing') {
+    if (!cachedRef) resources.push('拉取 Caddy 镜像 ' + CADDY_REF);
+    resources.push('创建 p7-caddy');
+  }
+  if (state === 'false') resources.push('启动 p7-caddy');
+  return resources;
 }
 
 function approve(target, flags, result, resources, snapshot) {
@@ -201,7 +217,7 @@ function approve(target, flags, result, resources, snapshot) {
   fail('请核对当前计划后执行：' + command);
 }
 
-export async function run({ flags }) {
+export async function run({ flags, approvedResources }) {
   const json = Boolean(flags.json);
   const result = {
     host: typeof flags.host === 'string' ? flags.host : null,
@@ -214,7 +230,7 @@ export async function run({ flags }) {
     ready: false
   };
   const progress = message => {
-    if (!json) process.stderr.write(message + '\n');
+    if (!json || approvedResources) process.stderr.write(message + '\n');
   };
   const warn = message => {
     result.warnings.push(message);
@@ -274,24 +290,22 @@ if [ -d /var/lib/caddy ]; then printf 'DATA=yes\\n'; fi
 if [ -e /etc/caddy/Caddyfile ] || [ -L /etc/caddy/Caddyfile ]; then printf 'CONFIG=yes\\n'; fi
 ${dockerMissing ? '' : `if docker network inspect p7net >/dev/null 2>&1; then printf 'NETWORK=yes\\n'; fi`}
 `);
-    const resources = dockerMissing ? ['docker.io', 'docker-compose-v2', 'docker.service'] : [];
-    if (!setup.has('NETWORK')) resources.push('新建网络 p7net');
-    if (!setup.has('SITES')) resources.push('/etc/caddy/sites');
-    if (!setup.has('DATA')) resources.push('/var/lib/caddy');
-    if (!setup.has('CONFIG')) resources.push('/etc/caddy/Caddyfile');
     const cachedRef = state === 'missing' && !dockerMissing
       ? (await remote('Caddy 镜像缓存检查', cachedCaddy)).get('IMAGE_REF') ?? null : null;
-    if (state === 'missing') {
-      if (!cachedRef) resources.push('拉取 Caddy 镜像 ' + CADDY_REF);
-      resources.push('创建 p7-caddy');
+    const resources = bootstrapResources({ dockerMissing, setup, state, cachedRef });
+    if (approvedResources) {
+      if (resources.some(resource => !approvedResources.includes(resource))) {
+        fail('初始化预检发现计划外变更。', '请单独运行 bootstrap 查看当前计划。');
+      }
+    } else {
+      approve(target, flags, result, resources, {
+        docker: docker.get('DOCKER_STATE'), version: docker.get('DOCKER_VERSION') ?? null,
+        caddy: state, cachedRef, ports: ports.get('PORTS'), key: target.key, mirrors: mirrors.map(({ url }) => url)
+      });
     }
-    if (state === 'false') resources.push('启动 p7-caddy');
-    approve(target, flags, result, resources, {
-      docker: docker.get('DOCKER_STATE'), version: docker.get('DOCKER_VERSION') ?? null,
-      caddy: state, cachedRef, ports: ports.get('PORTS'), key: target.key, mirrors: mirrors.map(({ url }) => url)
-    });
 
     if (dockerMissing) {
+      progress('正在安装 Docker');
       docker = await remote('Docker 安装', `
 apt-get update
 DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2
@@ -337,6 +351,7 @@ fi
       result.warnings.push(message);
       process.stderr.write(message + '\n');
     } else {
+      if (!cachedRef) progress('正在拉取 Caddy 镜像');
       let ref = cachedRef ?? (await remote('Caddy 镜像准备', pullScript(mirrors), 900_000)).get('IMAGE_REF');
       let localId;
       if (!ref) {
@@ -381,6 +396,7 @@ printf 'CADDY_VERSION=%s\\n' "$version"
     }
   }
 
+  if (approvedResources) return result;
   if (json) process.stdout.write(JSON.stringify(result) + '\n');
   else if (result.ready) process.stdout.write('已就绪\n');
 }

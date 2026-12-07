@@ -5,12 +5,15 @@ export function runScript({ host, user, key }, script, timeout = 60_000) {
     const child = execFile('ssh', [
       '-i', key, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=10',
       '-o', 'BatchMode=yes', user + '@' + host, 'bash', '-s'
-    ], { timeout }, (error, stdout) => {
+    ], { timeout }, (error, stdout, stderr) => {
       if (error) {
+        // 公网 IP 被回收再分配时，known_hosts 里的旧指纹会让 accept-new 直接拒绝连接。
+        const hostKeyChanged = /Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED/i.test(stderr || '');
         // 不传播包含本地私钥路径和远程输出的原始错误。
         reject(Object.assign(new Error('SSH 远程步骤失败'), {
           remoteCode: error.code,
-          timedOut: error.killed
+          timedOut: error.killed,
+          hostKeyChanged
         }));
         return;
       }
