@@ -126,7 +126,11 @@ export async function cli(argv) {
       commandHelp(name);
     } else {
       const base = positional[0];
-      const candidate = Object.keys(PARAMS).find(key => key === base || key.startsWith(`${base} `));
+      // prune 与 rm 用标志区分形态，按传入的标志选对应帮助。
+      let candidate;
+      if (base === 'prune') candidate = flags.host !== undefined ? 'prune --host' : 'prune --local';
+      else if (base === 'rm') candidate = 'rm --purge';
+      else candidate = Object.keys(PARAMS).find(key => key === base || key.startsWith(`${base} `));
       commandHelp(candidate || name);
     }
     return;
