@@ -499,6 +499,9 @@ export async function run({ flags }) {
       } while (await findInstance(ecs, settings.name));
     }
     const existing = flags.name === undefined ? undefined : instance;
+    if (!existing && typeof flags.name === 'string' && !/^p7-/i.test(flags.name)) {
+      process.stderr.write('提示：主机名建议省略 --name，由工具生成 p7-xxxxxx。一台主机可以跑多个应用，不要用项目名。\n');
+    }
     const bootstrapPlan = flags.bootstrap && !existing ? bootstrapResources() : null;
     const reuseNotice = '复用现有主机，已忽略 --bootstrap。';
     if (flags.bootstrap && existing) process.stderr.write(reuseNotice + '\n');
