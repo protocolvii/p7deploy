@@ -105,6 +105,16 @@ probe() {
     printf '%s' "$out" | awk '/HTTP\\//{print $2; exit}'
   fi
 }
+# 慢启动应用在预热期会没有响应，容器内探针最多等 60 秒。
+wait_probe() {
+  local code=''
+  for attempt in $(seq 1 30); do
+    code=$(probe "$1")
+    [[ "$code" =~ ^[23][0-9]{2}$ ]] && { printf '%s' "$code"; return; }
+    sleep 2
+  done
+  printf '%s' "$code"
+}
 `;
 
 export async function resolveDoh(domain, type) {
@@ -580,6 +590,7 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
 
     let dnsReady = true;
     let httpsCheck = {};
+    let httpsResponse = {};
     if (domain) {
       const resolver = new Resolver({ timeout: 2000, tries: 1 });
       const type = isIP(host) === 6 ? 'AAAA' : 'A';
@@ -596,9 +607,10 @@ if ! docker exec p7-caddy caddy reload --config /etc/caddy/Caddyfile; then resto
       const https = await poll(300, async remaining => {
         const check = await probeHttps(domain, host, Math.min(10_000, remaining));
         httpsCheck = check;
+        if (check.code && check.code !== '000') httpsResponse = check;
         return check.ok || check.terminal;
       });
-      result.checks.https = httpsCheck.code ?? null;
+      result.checks.https = httpsResponse.code ?? httpsCheck.code ?? null;
       if (https && httpsCheck.ok) progress('证书已签发');
     }
 
@@ -608,8 +620,8 @@ docker inspect -f 'RUNNING={{.State.Running}}
 IMAGE={{.Image}}' "${id}"
 id=${quote(id)}
 ${containerProbe}
-printf 'ROOT=%s\\n' "$(probe /)"
-${deepRoute ? `printf 'DEEP=%s\\n' "$(probe ${quote(deepRoute)})"` : ''}
+printf 'ROOT=%s\\n' "$(wait_probe /)"
+${deepRoute ? `printf 'DEEP=%s\\n' "$(wait_probe ${quote(deepRoute)})"` : ''}
 ${domain ? '' : `
 ip=$(docker inspect -f '{{with index .NetworkSettings.Networks "p7net"}}{{.IPAddress}}{{end}}' "${id}")
 access=
@@ -628,16 +640,14 @@ printf 'IP_HTTP=%s\\nIP=%s\\n' "$access" "$ip"`}
     if (deepRoute && !good(result.checks.deep)) failures.push(`深路由 ${deepRoute} 检查未通过（${result.checks.deep || '无响应'}）`);
     if (domain && !dnsReady) failures.push('解析未生效');
     if (domain && !httpsCheck.ok) {
-      failures.push(`HTTPS 检查未通过（状态码 ${result.checks.https || '无响应'}，remote_ip ${httpsCheck.ip || '无'}，已按 --resolve 固定到目标机${httpsCheck.error ? '，' + httpsCheck.error : ''}）`);
+      failures.push(`HTTPS 检查未通过（状态码 ${result.checks.https || '无响应'}，remote_ip ${(httpsResponse.code ? httpsResponse.ip : httpsCheck.ip) || '无'}，已按 --resolve 固定到目标机${httpsCheck.error ? '，' + httpsCheck.error : ''}）`);
     }
     if (!domain && !good(checks.get('IP_HTTP'))) failures.push(`直连检查未通过（${checks.get('IP_HTTP') || '无响应'}）`);
     if (failures.length) {
-      // 502 提示只在最终结果仍是 502 时给：带域名时看 HTTPS 的最终
-      // 状态码，没有域名时看直连的 IP_HTTP。预热期内的 5xx 已经由
-      // 轮询等到预算耗尽，不会走到这里。
-      const finalCode = String((domain ? httpsCheck.code : checks.get('IP_HTTP')) ?? '');
-      const hint = finalCode === '502'
-        ? '502 通常意味着应用只在 127.0.0.1 或非 8080 端口上监听，Caddy 从容器外连不上。请让镜像监听 0.0.0.0:8080。'
+      const hint = (domain
+        ? !httpsCheck.ok && /^(502|503|504)$/.test(httpsResponse.code) && sameIP(httpsResponse.ip, host)
+        : /^(502|503|504)$/.test(String(checks.get('IP_HTTP') ?? '')))
+        ? '应用可能尚未就绪、只监听 127.0.0.1，或监听非 8080 端口。'
         : '';
       fail(`部署验收失败：${failures.join('；')}。${hint}`);
     }

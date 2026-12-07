@@ -43,15 +43,17 @@ function lockError() {
 }
 
 async function staleLock(mtimeMs) {
+  const expired = Date.now() - mtimeMs > 60_000;
   let metadata;
   try {
     metadata = JSON.parse(await readFile(lockFile, 'utf8'));
   } catch {
-    return Date.now() - mtimeMs >= 60_000;
+    return expired;
   }
   const { pid, startedAt, host } = metadata ?? {};
-  if (host !== hostname() || !Number.isSafeInteger(pid) || pid <= 0 ||
-      typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return false;
+  if (typeof host !== 'string' || !host || !Number.isSafeInteger(pid) || pid <= 0 ||
+      typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return expired;
+  if (host !== hostname()) return false;
   try {
     process.kill(pid, 0);
   } catch (error) {

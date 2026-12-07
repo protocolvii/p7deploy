@@ -238,10 +238,10 @@ step=38
 id=$("${'$'}{compose[@]}" ps -q "$app")
 [ "$(docker inspect -f '{{.State.Running}} {{.Image}}' "$id")" = "true $expected" ]
 ${containerProbe}
-code=$(probe /)
+code=$(wait_probe /)
 [[ "$code" =~ ^[23][0-9]{2}$ ]] || exit 47
 if [ -n "$deep_route" ]; then
-  code=$(probe "$deep_route")
+  code=$(wait_probe "$deep_route")
   [[ "$code" =~ ^[23][0-9]{2}$ ]] || exit 48
 fi
 step=39
@@ -540,9 +540,12 @@ fingerprint=$({
       try {
         const type = isIP(target.host) === 6 ? 'AAAA' : 'A';
         const resolver = new Resolver({ timeout: 3000, tries: 1 });
-        const addresses = await resolveDoh(domain, type).catch(() =>
-          type === 'AAAA' ? resolver.resolve6(domain) : resolver.resolve4(domain));
-        if (!addresses.some(address => sameIP(address, target.host))) fail('DNS 未解析到目标 IP');
+        const dnsReady = await poll(60, async () => {
+          const addresses = await resolveDoh(domain, type).catch(() =>
+            type === 'AAAA' ? resolver.resolve6(domain) : resolver.resolve4(domain));
+          return addresses.some(address => sameIP(address, target.host));
+        });
+        if (!dnsReady) fail('等待 DNS 解析到目标 IP 超时');
         let check = {};
         await poll(60, async remaining => {
           check = await probeHttps(domain, target.host, Math.min(10_000, remaining));
