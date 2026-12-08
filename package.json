@@ -1,6 +1,6 @@
 {
   "name": "p7deploy",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "description": "Ship a built web app image to a cloud host and put a domain on it.",
   "type": "module",
