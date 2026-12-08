@@ -47,7 +47,7 @@ const PARAMS = {
   start: ['--host <ip>', '--app <name>', '--json'],
   down: ['--host <ip>', '--app <name>', '--approve-plan <token>', '--json'],
   'rm --purge': ['--host <ip>', '--app <name>', '--purge', '--approve-plan <token>', '--json'],
-  'prune --local': ['--apply', '--approve-plan <token>', '--json'],
+  'prune --local': ['--apply', '--approve-plan <token>', '--keep <n>', '--json'],
   'prune --host': ['--host <ip>', '--app <name>', '--apply', '--approve-plan <token>', '--keep <n>', '--json']
 };
 

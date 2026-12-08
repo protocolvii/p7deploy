@@ -6,6 +6,7 @@ import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { candidateCheck, candidateHint, containerProbe, deepRouteOption, poll, probeHttps, resolveDoh, sameIP } from './deploy.js';
 import { loadCredentials } from '../credentials.js';
+import { forgetDomain } from '../domains.js';
 import { readHosts, updateHosts } from '../hosts.js';
 import { local } from '../image.js';
 import { runScript } from '../ssh.js';
@@ -589,6 +590,12 @@ fingerprint=$({
     fail('本地主机清单更新失败，远端清理已完成。');
   }
   result.completed.push('本地主机清单');
+  // 域名记录只在清理全部成功后丢弃：中途失败时用户会重跑同一份计划。
+  try {
+    await forgetDomain(target.app);
+  } catch {
+    result.warnings.push('本地域名记录清理失败，下次部署同名应用可能复用旧域名。');
+  }
 }
 
 export async function run({ flags, positional, head }) {
